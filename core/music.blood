@@ -1,0 +1,1290 @@
+namespace chimebound
+
+// Deterministic music engine: Music, Contour, Phrases, Arrangement, Instruments,
+// Chimes and Volumes, ported bit-exactly from the Java reference.
+
+const SOLO_LIMIT: i32 = 48
+const MAX_BEATS_C: i32 = 64
+const CHORD_TONES_C: i32 = 4
+const START_DELAY_MS: i32 = 180
+const RELEASE_MS: i32 = 1500
+const UPBEAT_SCORE_MS: i32 = 28320
+const FREE: i32 = -2147483648
+const MAX_TAP_NOTES_C: i32 = 49152
+
+const ANCHORS: [i32; 6] = [40, 48, 55, 62, 69, 76]
+
+const RATIO_BITS: [u32; 121] = [1023410176u32, 1023908989u32, 1024437462u32, 1024997360u32, 1025590552u32, 1026219016u32, 1026884851u32, 1027590279u32, 1028337653u32, 1029129469u32, 1029968368u32, 1030857151u32, 1031798784u32, 1032297597u32, 1032826070u32, 1033385968u32, 1033979160u32, 1034607624u32, 1035273459u32, 1035978887u32, 1036726261u32, 1037518077u32, 1038356976u32, 1039245759u32, 1040187392u32, 1040686205u32, 1041214678u32, 1041774576u32, 1042367768u32, 1042996232u32, 1043662067u32, 1044367495u32, 1045114869u32, 1045906685u32, 1046745584u32, 1047634367u32, 1048576000u32, 1049074813u32, 1049603286u32, 1050163184u32, 1050756376u32, 1051384840u32, 1052050675u32, 1052756103u32, 1053503477u32, 1054295293u32, 1055134192u32, 1056022975u32, 1056964608u32, 1057463421u32, 1057991894u32, 1058551792u32, 1059144984u32, 1059773448u32, 1060439283u32, 1061144711u32, 1061892085u32, 1062683901u32, 1063522800u32, 1064411583u32, 1065353216u32, 1065852029u32, 1066380502u32, 1066940400u32, 1067533592u32, 1068162056u32, 1068827891u32, 1069533319u32, 1070280693u32, 1071072509u32, 1071911408u32, 1072800191u32, 1073741824u32, 1074240637u32, 1074769110u32, 1075329008u32, 1075922200u32, 1076550664u32, 1077216499u32, 1077921927u32, 1078669301u32, 1079461117u32, 1080300016u32, 1081188799u32, 1082130432u32, 1082629245u32, 1083157718u32, 1083717616u32, 1084310808u32, 1084939272u32, 1085605107u32, 1086310535u32, 1087057909u32, 1087849725u32, 1088688624u32, 1089577407u32, 1090519040u32, 1091017853u32, 1091546326u32, 1092106224u32, 1092699416u32, 1093327880u32, 1093993715u32, 1094699143u32, 1095446517u32, 1096238333u32, 1097077232u32, 1097966015u32, 1098907648u32, 1099406461u32, 1099934934u32, 1100494832u32, 1101088024u32, 1101716488u32, 1102382323u32, 1103087751u32, 1103835125u32, 1104626941u32, 1105465840u32, 1106354623u32, 1107296256u32]
+
+const THEMES: [i32; 420] = [0, 2, 3, 4, 7, 6, 5, 4, 4, 3, 2, 1, 2, -1, 0, 0, 1, 2, 4, 3, 2, 3, 0, 2, 3, 5, 4, 3, 0, 4, 5, 7, 5, 4, 2, 5, 2, 1, 0, 2, 3, 4, 0, 4, 3, 2, 0, 1, 2, 5, 3, 2, 0, 2, 1, 0, 0, 2, 3, 4, 7, 6, 4, 6, 3, 2, 1, -1, 0, 1, 0, 0, 1, 2, 4, 3, 2, 3, 3, 4, 5, 3, 2, 0, 0, 4, 3, 2, 4, 3, 1, 5, 2, 3, 4, 5, 4, 2, 0, 7, 6, 5, 4, 2, 0, 3, 3, 2, 0, 3, 4, 5, 0, 2, 1, 0, 4, 3, 2, 4, 1, 2, 3, 4, 2, 1, 0, 4, 5, 4, 2, 1, 0, 3, 3, 2, 3, 5, 4, 3, 0, 2, 3, 4, 5, 7, 4, 4, 1, 3, 2, 1, 0, -1, 0, 0, 2, 4, 7, 5, 4, 5, 5, 4, 2, 0, 1, 2, 0, 0, 1, 2, 4, 5, 7, 2, 6, 5, 4, 2, 1, 0, 0, 7, 6, 4, 2, 3, 4, 5, 5, 4, 2, 0, 1, 2, 0, 2, 4, 6, 7, 6, 5, 3, 5, 4, 3, 0, 2, 3, 0, 2, 2, 4, 5, 4, 7, 3, 5, 3, 2, 0, 2, 3, 0, 4, 2, 0, 2, 4, 5, 4, 4, 1, 2, 4, 2, 1, 0, 0, 1, 2, 4, 5, 7, 5, 5, 4, 2, 0, 1, 2, 0, 4, 3, 4, 2, 1, 0, 3, 0, 2, 1, 3, 2, 0, 0, 2, 1, 0, 2, 4, 6, 6, 6, 4, 3, 1, 0, -1, 0, 0, 2, 1, 4, 3, 2, 5, 3, 2, 3, 5, 4, 2, 0, 0, 4, 2, 7, 6, 4, 5, 5, 7, 6, 4, 2, 0, 0, 4, 5, 7, 4, 2, 0, 2, 2, 4, 3, 6, 4, 2, 0, 7, 4, 5, 2, 1, 0, 3, 0, 2, 3, 5, 3, 2, 0, 7, 6, 5, 4, 2, 3, 3, 3, 1, 0, 3, 2, 0, 0, 2, 4, 3, 2, 0, 1, 6, 1, 3, 4, 3, 1, 0, 0, 4, 3, 2, 0, 1, 0, 2, 2, 4, 6, 4, 3, 2, 0, 0, 2, 4, 2, 0, 2, 3, 3, 5, 4, 3, 2, 0, 0, 4, 5, 7, 4, 2, 1, 4, 1, 2, 4, 6, 5, 4, 0, 2, 1, 2, 4, 7, 5, 5, 5, 4, 3, 2, 1, 0]
+const MAJOR_BOOK: [i32; 70] = [5, 0, 2, 4, 5, 4, 2, 3, 3, 2, 2, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 4, 4, 3, 2, 1, 2, 4, 5, 5, 4, 6, 7, 6, 5, 2, 4, 2, 3, 2, 1, 0, 3, 3, 4, 5, 7, 6, 5, 4, 4, 3, 3, 1, 0, -1, 1, 1, 2, 3, 5, 4, 3, 5, 2, 1, 0, 2, 3, 4]
+const MINOR_BOOK: [i32; 70] = [3, 0, 1, 2, 3, 4, 5, 6, 4, 3, 3, 1, 0, -1, 5, 2, 4, 5, 7, 6, 5, 4, 4, 2, 1, 4, 3, 1, 2, 2, 3, 4, 6, 5, 4, 6, 3, 2, 1, 3, 4, 6, 5, 7, 6, 5, 4, 3, 2, 3, 3, 2, 1, 0, -1, 0, 3, 3, 4, 5, 7, 6, 5, 2, 4, 5, 6, 4, 3, 2]
+const CADENCES: [i32; 56] = [4, 4, 3, 2, 1, 0, -1, 0, 0, 0, 0, 0, 0, 0, 4, 4, 5, 4, 6, 5, 6, 0, 7, 0, 0, 0, 0, 0, 3, 5, 4, 3, 5, 3, 1, 0, 2, 0, 0, 0, 0, 0, 4, 4, 2, 1, 4, 6, 5, 0, 4, 0, 0, 0, 0, 0]
+const ORDER: [i32; 24] = [0, 3, 2, 5, 1, 4, 0, 3, 4, 1, 2, 5, 0, 3, 2, 4, 5, 1, 0, 3, 2, 1, 5, 4]
+const TONIC: [i32; 10] = [62, 64, 65, 67, 60, 65, 62, 63, 61, 64]
+const TEMPO: [i32; 10] = [79, 69, 73, 84, 66, 87, 72, 74, 67, 96]
+const MAJOR_SCALE: [i32; 7] = [0, 2, 4, 5, 7, 9, 11]
+const MINOR_SCALE: [i32; 7] = [0, 2, 3, 5, 7, 8, 10]
+const PICK: [i32; 6] = [0, 1, 2, 4, 5, 6]
+const PICKUP: [i32; 6] = [0, 2, 3, 4, 6, 7]
+const ISLAND: [i32; 6] = [0, 1, 3, 4, 5, 6]
+const WALTZ: [i32; 6] = [0, 2, 4, 3, 5, 1]
+const BACKBEAT: [i32; 6] = [0, 3, 2, 5, 1, 4]
+const LATE: [i32; 6] = [0, 3, 1, 4, 5, 2]
+const ROLL: [i32; 6] = [0, 3, 2, 4, 5, 1]
+const LEAD_IN: [i32; 6] = [0, 3, 1, 5, 4, 2]
+const TRESILLO: [i32; 6] = [0, 2, 5, 4, 1, 3]
+const BREATH: [i32; 6] = [0, 3, 5, 2, 4, 1]
+const LONG: [i32; 6] = [0, 3, 4, 2, 5, 1]
+const COUNTRY: [i32; 16] = [0, 3, 0, 4, 0, 3, 4, 0, 3, 0, 4, 0, 0, 3, 0, 4]
+const JAZZ: [i32; 16] = [0, 3, 6, 2, 0, 3, 1, 4, 5, 3, 1, 4, 0, 3, 6, 2]
+const ENSEMBLES: [i32; 40] = [0, 1, 4, 3, 1, 0, 11, 4, 2, 3, 4, 0, 3, 5, 0, 4, 4, 0, 1, 11, 5, 3, 0, 6, 6, 10, 3, 4, 7, 11, 8, 6, 8, 11, 0, 6, 9, 3, 4, 0]
+const LAYER_GAIN: [f32; 4] = [0.90f32, 0.34f32, 0.23f32, 0.16f32]
+const ALLOC_ORDER_LAST: [i32; 18] = [0, 2, 1, 0, 1, 2, 0, 1, 2, 0, 1, 2, 2, 0, 1, 0, 1, 2]
+const ALLOC_ORDER_OPEN: [i32; 23] = [0, 1, 2, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 2, 0, 1, 2, 3, 0, 1, 3, 3]
+
+// ── Java numeric helpers ─────────────────────────────────────────────────────
+
+priv fn floor_div_i32(a: i32, b: i32) -> i32 {
+    let q: i32 = a / b
+    let r: i32 = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+priv fn floor_mod_i32(a: i32, b: i32) -> i32 {
+    let r: i32 = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { r + b } else { r }
+}
+
+priv fn floor_mod_i64(a: i64, b: i64) -> i64 {
+    let r: i64 = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { r + b } else { r }
+}
+
+priv fn music_round_f32(a: f32) -> i32 {
+    let bits: i32 = a.to_bits().to_i32()
+    let exp: i32 = (bits & 0x7f800000) >> 23
+    let shift: i32 = (24 - 2 + 127) - exp
+    if (shift & -32) == 0 {
+        let r0: i32 = (bits & 0x007fffff) | 0x00800000
+        let r: i32 = if bits < 0 { -r0 } else { r0 }
+        ((r >> shift) + 1) >> 1
+    } else {
+        a.to_i32()
+    }
+}
+
+priv fn music_round_f64(a: f64) -> i64 {
+    let bits: i64 = a.to_bits().to_i64()
+    let exp: i64 = (bits & 0x7ff0000000000000i64) >> 52i64
+    let shift: i64 = (53 - 2 + 1023) - exp
+    if (shift & -64) == 0 {
+        let r0: i64 = (bits & 0x000fffffffffffffi64) | 0x0010000000000000i64
+        let r: i64 = if bits < 0 { -r0 } else { r0 }
+        ((r >> shift) + 1) >> 1
+    } else {
+        a.to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn route_hash(ibuf: [i32], len: i32) -> i32 {
+    let h: i32 = 1
+    let i: i32 = 0
+    while i < len {
+        h = 31 * h + ibuf[OFF_SOL_ROUTE + i.to_u64()]
+        i += 1
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn phrase_seed(board_seed: i64, hash: i32, scene: i32) -> i64 {
+    board_seed ^ (hash.to_i64() * 31i64 + scene.to_i64())
+}
+
+// ── Phrases tables & helpers ─────────────────────────────────────────────────
+
+priv fn phrase_pitch(key: i32, minor: bool, degree: i32) -> i32 {
+    let d: i32 = floor_div_i32(degree, 7)
+    let m: i32 = floor_mod_i32(degree, 7)
+    let sc: i32 = if minor { MINOR_SCALE[m.to_u64()] } else { MAJOR_SCALE[m.to_u64()] }
+    key + 12 * d + sc
+}
+
+priv fn theme_val(scene: i32, variant: i32, bar: i32, slot: i32) -> i32 {
+    let idx: i32 = (((scene * 3 + variant) * 2 + bar) * 7) + slot
+    THEMES[idx.to_u64()]
+}
+
+priv fn book_val(minor: bool, row: i32, bar: i32, slot: i32) -> i32 {
+    let idx: u64 = (((row * 2 + bar) * 7) + slot).to_u64()
+    if minor { MINOR_BOOK[idx] } else { MAJOR_BOOK[idx] }
+}
+
+priv fn cadence_val(cad: i32, bar: i32, slot: i32) -> i32 {
+    let idx: i32 = ((cad * 2 + bar) * 7) + slot
+    CADENCES[idx.to_u64()]
+}
+
+priv fn alloc_counts(count: i32, last: bool, mut out: [i32]) {
+    out[0] = 0
+    out[1] = 0
+    out[2] = 0
+    out[3] = 1
+    if count > 1 {
+        let i: i32 = 0
+        while i < count - 1 {
+            let o: i32 = if last { ALLOC_ORDER_LAST[i.to_u64()] } else { ALLOC_ORDER_OPEN[i.to_u64()] }
+            out[o.to_u64()] += 1
+            i += 1
+        }
+    }
+}
+
+priv fn opening_for(phrase: i32, total: i32, hook: i32, variants: i32) -> i32 {
+    if phrase == total - 1 { return hook }
+    if phrase % 4 < 2 { return (hook + phrase / 4) % variants }
+    -1
+}
+
+// ── Arrangement ──────────────────────────────────────────────────────────────
+
+priv fn arr_root(scene: i32, phrase: i32, bar: i32, return_home: bool, written: i32) -> i32 {
+    let idx: i32 = if return_home && bar < 2 { bar } else { (phrase % 4) * 4 + bar }
+    if scene == 9 { return COUNTRY[idx.to_u64()] }
+    if scene == 6 { return JAZZ[idx.to_u64()] }
+    written
+}
+
+priv fn order_at(row: i32, j: u64) -> i32 {
+    if row == 0 { ORDER[j] }
+    else if row == 1 { ORDER[6u64 + j] }
+    else if row == 2 { ORDER[12u64 + j] }
+    else if row == 3 { ORDER[18u64 + j] }
+    else if row == 4 { PICK[j] }
+    else if row == 5 { PICKUP[j] }
+    else if row == 6 { ISLAND[j] }
+    else if row == 7 { WALTZ[j] }
+    else if row == 8 { LEAD_IN[j] }
+    else if row == 9 { TRESILLO[j] }
+    else if row == 10 { BREATH[j] }
+    else if row == 11 { LONG[j] }
+    else { LATE[j] }
+}
+
+priv fn arr_order_row(scene: i32, pattern: i32, standard_row: i32) -> i32 {
+    if scene == 1 { return 10 }
+    if scene == 2 { return 7 }
+    if scene == 4 || scene == 8 { return 11 }
+    if scene == 5 { return 9 }
+    if scene == 9 {
+        if pattern == 0 { return 2 }
+        if pattern == 1 { return 8 }
+        if pattern == 2 { return 0 }
+        return 12
+    }
+    if scene == 7 { return if pattern % 2 == 0 { 0 } else { 12 } }
+    if scene == 6 { return if pattern % 2 == 0 { 11 } else { 0 } }
+    standard_row
+}
+
+priv fn arr_position(scene: i32, pattern: i32, slot: i32, style: i32) -> f64 {
+    let lively: bool = style == 0
+    if scene == 5 {
+        return ISLAND[slot.to_u64()].to_f64() * 0.75
+    }
+    if scene == 9 || scene == 7 || scene == 6 {
+        let eighth: i32 = if pattern % 2 == 0 { PICK[slot.to_u64()] } else { PICKUP[slot.to_u64()] }
+        let shuffle: f64 = if scene == 6 {
+            if lively { 0.30 } else { 0.23 }
+        } else if scene == 9 {
+            0.10
+        } else {
+            0.0
+        }
+        return 0.75 * (eighth.to_f64() + (eighth % 2).to_f64() * shuffle)
+    }
+    if scene == 2 { return slot.to_f64() }
+    if scene == 1 {
+        let extra: f64 = if slot == 2 { 0.18 } else if slot == 5 { 0.10 } else { 0.0 }
+        return slot.to_f64() + extra
+    }
+    let extra2: f64 = if lively && slot % 3 == 1 { 0.13 } else { 0.0 }
+    slot.to_f64() + extra2
+}
+
+priv fn arr_strong(scene: i32, slot: i32) -> bool {
+    if scene == 2 { return slot % 2 == 0 }
+    if scene == 5 { return slot == 0 || slot == 2 || slot == 5 }
+    slot % 3 == 0
+}
+
+priv fn arr_accent(scene: i32, slot: i32) -> f32 {
+    if slot == 0 { return 1.0f32 }
+    if scene == 2 {
+        if slot == 2 { return 0.77f32 }
+        if slot == 4 { return 0.84f32 }
+        return 0.62f32
+    }
+    if scene == 5 {
+        if slot == 2 { return 0.99f32 }
+        if slot == 5 { return 0.94f32 }
+        return 0.71f32
+    }
+    if scene == 9 { return if slot == 3 { 0.96f32 } else { 0.84f32 } }
+    if scene == 4 { return if slot == 3 { 1.03f32 } else { 0.89f32 } }
+    if scene == 8 { return if slot == 3 { 0.89f32 } else { 0.74f32 } }
+    if slot == 3 { return 0.92f32 }
+    if slot == 5 { return 0.74f32 }
+    0.80f32
+}
+
+priv fn arr_bass_beat(scene: i32, slot: i32) -> bool {
+    slot == 0 || ((scene == 9 || scene == 7) && slot == 3)
+}
+
+priv fn arr_melodic_color(scene: i32, slot: i32, root: i32, degree: i32, chord: bool) -> f64 {
+    if scene == 1 {
+        let step: i32 = floor_mod_i32(degree, 7)
+        return if step == 1 || step == 5 { 2.6 } else { 0.0 }
+    }
+    if scene == 9 {
+        let step: i32 = floor_mod_i32(degree, 7)
+        let pent: f64 = if step == 3 || step == 6 { 2.0 } else { 0.0 }
+        let drone: i32 = if root == 4 { 4 } else { 7 }
+        let extra: f64 = if slot % 3 == 2 { 0.46 * (degree - drone).abs().to_f64() } else { 0.0 }
+        return pent + extra
+    }
+    if scene == 7 {
+        let base: f64 = if chord { 0.0 } else { 2.4 }
+        let target: i32 = if slot % 2 == 0 { 2 } else { 6 }
+        return base + 0.48 * (degree - target).abs().to_f64()
+    }
+    0.0
+}
+
+priv fn arr_accent_sound(scene: i32, slot: i32) -> i32 {
+    if scene == 9 { return if arr_bass_beat(scene, slot) { 0 } else { 1 } }
+    if scene == 5 { return if slot == 0 { 0 } else { 2 } }
+    if scene == 6 { return if slot == 3 { 3 } else { -1 } }
+    if scene == 8 { return if slot == 0 { 4 } else { -1 } }
+    if scene == 7 { return if arr_bass_beat(scene, slot) { 4 } else { -1 } }
+    -1
+}
+
+priv fn arr_gain(scene: i32, part: i32, bass: bool, strong: bool) -> f32 {
+    if scene == 9 {
+        if part == 0 { return 0.56f32 }
+        if bass { return 0.36f32 }
+        return if strong { 0.11f32 } else { 0.135f32 }
+    }
+    if scene == 8 {
+        if part == 0 { return 0.47f32 }
+        if bass { return 0.26f32 }
+        return 0.15f32
+    }
+    if scene == 4 && part == 0 { return 0.49f32 }
+    if part == 0 { return 0.57f32 }
+    if bass { return 0.30f32 }
+    if part == 1 { return 0.195f32 }
+    if part == 2 { return 0.15f32 }
+    0.12f32
+}
+
+priv fn arr_ensemble_val(scene: i32, i: i32) -> i32 {
+    ENSEMBLES[(scene * 4 + i).to_u64()]
+}
+
+priv fn arr_layer_voice(scene: i32, primary: i32, part: i32, layer: i32) -> i32 {
+    let index: i32 = layer % 4
+    if index == 0 { return primary }
+    let i: i32 = 0
+    while i < 4 {
+        let voice: i32 = ENSEMBLES[(scene * 4 + (i + part + 1) % 4).to_u64()]
+        if voice != primary {
+            index -= 1
+            if index == 0 { return voice }
+        }
+        i += 1
+    }
+    primary
+}
+
+priv fn arr_layer_gain(scene: i32, layer: i32, copies: i32) -> f32 {
+    let slot: i32 = layer % 4
+    let unison: i32 = 1 + (copies - 1 - slot) / 4
+    let g: f32 = LAYER_GAIN[slot.to_u64()]
+    let factor: f32 = if scene == 8 { 0.87f32 } else { 1.0f32 }
+    g * factor / unison.to_f32()
+}
+
+priv fn arr_voice(scene: i32, lead: i32, style: i32, part: i32, bass: bool, strong: bool) -> i32 {
+    if part == 0 { return lead }
+    let lively: bool = style == 0
+    if scene == 8 { return if lively && !strong { 8 } else { 11 } }
+    if bass {
+        if scene == 1 { return 0 }
+        if scene == 2 || scene == 6 || scene == 9 { return 3 }
+        return lead
+    }
+    if scene == 0 { return if lively { 0 } else { 4 } }
+    if scene == 1 { return 0 }
+    if scene == 2 { return if lively { 2 } else { 4 } }
+    if scene == 3 { return if lively { 5 } else { 4 } }
+    if scene == 4 { return if lively { 0 } else { 4 } }
+    if scene == 5 { return if strong { 3 } else { 5 } }
+    if scene == 6 { return lead }
+    if scene == 7 { return if lively { 7 } else { 11 } }
+    if scene == 9 { return if lively { 9 } else { 4 } }
+    lead
+}
+
+priv fn arr_hold(scene: i32, style: i32, part: i32, bass: bool, gap: i32, remaining: i32) -> i32 {
+    if bass {
+        if scene == 9 { return if remaining < 330 { remaining } else { 330 } }
+        if scene == 7 {
+            let r: i32 = music_round_f32(gap.to_f32() * 1.25f32)
+            return if remaining < r { remaining } else { r }
+        }
+        return remaining
+    }
+    let lead: bool = part == 0
+    let gate: f32 = 0.0f32
+    if scene == 0 { gate = if lead { 1.14f32 } else { 0.85f32 } }
+    else if scene == 1 { gate = if lead { 0.79f32 } else { 0.58f32 } }
+    else if scene == 2 { gate = if lead { 0.8f32 } else { 0.53f32 } }
+    else if scene == 4 { gate = if lead { 1.02f32 } else { 0.96f32 } }
+    else if scene == 5 { gate = if lead { 0.62f32 } else { 0.39f32 } }
+    else if scene == 6 { gate = if lead { 0.96f32 } else { 0.73f32 } }
+    else if scene == 7 { gate = if lead { 0.72f32 } else { 0.54f32 } }
+    else if scene == 8 { gate = if lead { 1.16f32 } else { 1.04f32 } }
+    else if scene == 9 { gate = if lead { 0.74f32 } else { 0.47f32 } }
+    else { gate = if lead { 0.86f32 } else { 0.38f32 } }
+    if !lead && style == 1 && gate < 0.90f32 { gate = 0.90f32 }
+    music_round_f32(gap.to_f32() * gate)
+}
+
+// ── Contour ──────────────────────────────────────────────────────────────────
+
+priv fn edge_width(fbuf: [f32], a: i32, b: i32) -> f64 {
+    let xa: f32 = fbuf[FOFF_V_X + a.to_u64()]
+    let xb: f32 = fbuf[FOFF_V_X + b.to_u64()]
+    (xb - xa).to_f64()
+}
+
+priv fn edge_rise(fbuf: [f32], a: i32, b: i32) -> f64 {
+    let ya: f32 = fbuf[FOFF_V_Y + a.to_u64()]
+    let yb: f32 = fbuf[FOFF_V_Y + b.to_u64()]
+    (ya - yb).to_f64()
+}
+
+priv fn contour_prepare(ibuf: [i32], fbuf: [f32], n: i32, count: i32, first: [i32],
+        mut outline: [f64], mut motion: [f64]) {
+    let route_off: u64 = OFF_SOL_ROUTE
+    let v0: i32 = ibuf[route_off]
+    let left: f64 = fbuf[FOFF_V_X + v0.to_u64()].to_f64()
+    let right: f64 = left
+    let top: f64 = fbuf[FOFF_V_Y + v0.to_u64()].to_f64()
+    let bottom: f64 = top
+    let total: f64 = 0.0
+    let i: i32 = 0
+    while i < n {
+        let a: i32 = ibuf[route_off + i.to_u64()]
+        let b: i32 = ibuf[route_off + (i + 1).to_u64()]
+        let xa: f32 = fbuf[FOFF_V_X + a.to_u64()]
+        let ya: f32 = fbuf[FOFF_V_Y + a.to_u64()]
+        let xad: f64 = xa.to_f64()
+        let yad: f64 = ya.to_f64()
+        if xad < left { left = xad }
+        if xad > right { right = xad }
+        if yad < top { top = yad }
+        if yad > bottom { bottom = yad }
+        let w: f64 = edge_width(fbuf, a, b)
+        let r: f64 = edge_rise(fbuf, a, b)
+        total += w.hypot(r)
+        i += 1
+    }
+
+    let p: i32 = 0
+    while p < count {
+        let start: i32 = first[p.to_u64()]
+        let end: i32 = first[(p + 1).to_u64()]
+        let advance: f64 = 0.0
+        let bend: f64 = 0.0
+        let j: i32 = start
+        while j < end {
+            let prev: i32 = (j + n - 1) % n
+            let a: i32 = ibuf[route_off + j.to_u64()]
+            let b: i32 = ibuf[route_off + (j + 1).to_u64()]
+            let wj: f64 = edge_width(fbuf, a, b)
+            let rj: f64 = edge_rise(fbuf, a, b)
+            let lenj: f64 = wj.hypot(rj)
+            let dxj: f64 = wj / lenj
+            let dyj: f64 = rj / lenj
+            let pa: i32 = ibuf[route_off + prev.to_u64()]
+            let pb: i32 = ibuf[route_off + (prev + 1).to_u64()]
+            let wp: f64 = edge_width(fbuf, pa, pb)
+            let rp: f64 = edge_rise(fbuf, pa, pb)
+            let lenp: f64 = wp.hypot(rp)
+            let dxp: f64 = wp / lenp
+            let dyp: f64 = rp / lenp
+            advance += dyj + 0.35 * dxj
+            bend += dxp * dyj - dyp * dxj
+            j += 1
+        }
+        let denom: f64 = (end - start).to_f64().sqrt()
+        motion[p.to_u64()] = (1.55 * advance + 1.25 * bend) / denom
+        p += 1
+    }
+
+    let i2: i32 = 0
+    while i2 < count {
+        let at: f64 = (i2.to_f64() + 0.5) * total / count.to_f64()
+        let j: i32 = 0
+        let cum: f64 = 0.0
+        let lenj: f64 = 0.0
+        let go: bool = true
+        while go && j < n {
+            let a: i32 = ibuf[route_off + j.to_u64()]
+            let b: i32 = ibuf[route_off + (j + 1).to_u64()]
+            let w: f64 = edge_width(fbuf, a, b)
+            let r: f64 = edge_rise(fbuf, a, b)
+            let len: f64 = w.hypot(r)
+            let nxt: f64 = cum + len
+            if nxt <= at {
+                cum = nxt
+                j += 1
+            } else {
+                lenj = len
+                go = false
+            }
+        }
+        if j >= n {
+            j = n - 1
+        }
+        let a: i32 = ibuf[route_off + j.to_u64()]
+        let b: i32 = ibuf[route_off + (j + 1).to_u64()]
+        let dnext: f64 = cum + lenj
+        let t: f64 = (at - cum) / (dnext - cum)
+        let xa_f: f32 = fbuf[FOFF_V_X + a.to_u64()]
+        let xb_f: f32 = fbuf[FOFF_V_X + b.to_u64()]
+        let ya_f: f32 = fbuf[FOFF_V_Y + a.to_u64()]
+        let yb_f: f32 = fbuf[FOFF_V_Y + b.to_u64()]
+        let dy_ab: f64 = (yb_f - ya_f).to_f64()
+        let dx_ab: f64 = (xb_f - xa_f).to_f64()
+        let height: f64 = (bottom - ya_f.to_f64() - t * dy_ab) / (bottom - top)
+        let across: f64 = (xa_f.to_f64() + t * dx_ab - left) / (right - left)
+        outline[i2.to_u64()] = 6.4 * (height - 0.5) + 2.4 * (across - 0.5)
+        i2 += 1
+    }
+}
+
+@overflow(wrap)
+priv fn transition(from: i32, to: i32, direction: f64) -> f64 {
+    let jump: i32 = (to - from).abs()
+    let deviation: f64 = (to - from).to_f64() - direction
+    let base: f64 = 0.26 * deviation * deviation
+    let add: f64 = if jump == 0 { 1.65 }
+        else if jump == 1 { 0.0 }
+        else if jump == 2 { 0.26 }
+        else if jump == 3 { 0.9 }
+        else if jump == 4 { 3.0 }
+        else { 12.0 }
+    base + add
+}
+
+priv fn contour_write(mut degrees: [i32], roots: [i32], slots: [i32], mut theme: [i32],
+        mut back: [i32], mut cost: [f64], mut next: [f64],
+        outline: [f64], motion: [f64],
+        a_ms: [i32], mut a_melody: [i32], a_bass: [i32], a_third: [i32],
+        a_fifth: [i32], a_seventh: [i32], a_slot: [i32], a_bar_end: [i32], a_strength: [f32],
+        start: i32, end: i32, beat_count: i32, key: i32, minor: bool, reprise: bool, before_reprise: bool,
+        scene: i32, cadence_start: i32) {
+    if end <= start { return }
+    let previous: i32 = if start == 0 { 0 } else { degrees[(start - 1).to_u64()] }
+    let i: i32 = start
+    while i < end {
+        let row: i32 = i - start
+        let slot: i32 = slots[i.to_u64()]
+        let fixed: i32 = if reprise { theme[slot.to_u64()] } else { FREE }
+        let outline_len: i32 = beat_count
+        let sample: i32 = (start + (2 * slot + 1) * outline_len / 24) % outline_len
+        let target: f64 = 2.1 + 0.36 * degrees[i.to_u64()].to_f64() + outline[sample.to_u64()] + 0.42 * motion[i.to_u64()]
+        let accent: bool = arr_strong(scene, slot % 6)
+        let k: i32 = 0
+        while k < 11 {
+            let d: i32 = k - 1
+            next[k.to_u64()] = std.f64.INFINITY
+            let interval: i32 = floor_mod_i32(d - roots[i.to_u64()], 7)
+            let chord: bool = interval == 0 || interval == 2 || interval == 4
+            if (fixed == FREE || d == fixed) && (!accent || chord) {
+                let miss: f64 = d.to_f64() - target
+                let local: f64 = 0.33 * miss * miss + (if chord { 0.0 } else { 0.45 })
+                local += arr_melodic_color(scene, slot % 6, roots[i.to_u64()], d, chord)
+                if i == end - 1 && before_reprise {
+                    local += transition(d, theme[0], 0.0)
+                }
+                if i == end - 1 && (start == 0 || reprise) {
+                    local += 0.45 * transition(d, cadence_start, 0.0)
+                }
+                if row == 0 {
+                    let tv: f64 = if start == 0 { 0.0 } else { transition(previous, d, motion[i.to_u64()]) }
+                    next[k.to_u64()] = local + tv
+                } else {
+                    let pk: i32 = 0
+                    while pk < 11 {
+                        let p: i32 = pk - 1
+                        let cp: f64 = cost[pk.to_u64()]
+                        if cp.is_finite() {
+                            let total: f64 = cp + local + transition(p, d, motion[i.to_u64()])
+                            if row >= 2 {
+                                let prior: i32 = back[((row - 1) * 11 + pk).to_u64()]
+                                if p == d && prior == p { total += 16.0 }
+                                let diff: i32 = p - prior
+                                let dp: i32 = if diff < 0 { -diff } else { diff }
+                                if dp >= 3 && diff * (d - p) >= 0 { total += 3.0 }
+                                if row >= 3 && prior == d && back[((row - 2) * 11 + (prior + 1)).to_u64()] == p {
+                                    total += 5.0
+                                }
+                            }
+                            if total < next[k.to_u64()] {
+                                next[k.to_u64()] = total
+                                back[(row * 11 + k).to_u64()] = p
+                            }
+                        }
+                        pk += 1
+                    }
+                }
+            }
+            k += 1
+        }
+        let c: i32 = 0
+        while c < 11 {
+            cost[c.to_u64()] = next[c.to_u64()]
+            c += 1
+        }
+        i += 1
+    }
+    let last: i32 = -1
+    let d2: i32 = 0
+    while d2 <= 9 {
+        if cost[(d2 + 1).to_u64()] < cost[(last + 1).to_u64()] {
+            last = d2
+        }
+        d2 += 1
+    }
+    let bi: i32 = end - 1
+    while bi >= start {
+        degrees[bi.to_u64()] = last
+        if start == 0 { theme[slots[bi.to_u64()].to_u64()] = last }
+        a_melody[bi.to_u64()] = phrase_pitch(key, minor, last)
+        if bi > start {
+            last = back[((bi - start) * 11 + (last + 1)).to_u64()]
+        }
+        bi -= 1
+    }
+}
+
+// ── Music voice / instrument helpers ─────────────────────────────────────────
+
+priv fn voice_pitches(melody: i32, bass_in: i32, third_in: i32, fifth_in: i32,
+        seventh_in: i32, slot: i32, count: i32, rising: bool, scene: i32,
+        bass_beat: bool, mut out: [i32]) {
+    out[0] = melody
+    if count == 1 { return }
+    let bass: i32 = bass_in
+    let third: i32 = third_in
+    let fifth: i32 = fifth_in
+    let seventh: i32 = seventh_in
+    while third > melody - 3 { third -= 12 }
+    while fifth > melody - 3 { fifth -= 12 }
+    while seventh > melody - 3 { seventh -= 12 }
+    let root: i32 = if bass + 12 <= melody - 3 { bass + 12 } else { bass }
+    if slot != 0 && bass_beat {
+        if scene == 9 {
+            bass = if bass + 7 > 52 { bass - 5 } else { bass + 7 }
+        }
+        if scene == 7 { bass = root }
+    }
+    let high: bool = rising != (slot % 2 == 0)
+    let color: i32 = if scene == 6 { seventh } else if scene == 9 { root } else { 0 }
+    let c0: i32 = if bass_beat { bass } else if high { fifth } else { third }
+    let c2: i32 = if high { third } else { fifth }
+    let c4: i32 = if high { fifth } else { third }
+    let cand: [i32; 11] = [c0, color, c2, root, c4, bass, third - 12, fifth - 12, melody - 12, melody - 19, melody - 24]
+    let found: i32 = 1
+    let ci: u64 = 0
+    while ci < 11 && found < count {
+        let tone: i32 = cand[ci]
+        ci += 1
+        if tone >= 35 && tone <= melody - 3 {
+            let fits: bool = true
+            let k: i32 = 0
+            while k < found {
+                let gap: i32 = (tone - out[k.to_u64()]).abs()
+                if gap < 3 || gap % 12 == 1 || gap % 12 == 11 || gap % 12 == 6 {
+                    fits = false
+                }
+                k += 1
+            }
+            if fits {
+                out[found.to_u64()] = tone
+                found += 1
+            }
+        }
+    }
+    if found < count {
+        let extra: [i32; 3] = [12, 5, 24]
+        let ei: u64 = 0
+        while ei < 3 && found < count {
+            let tone: i32 = melody - extra[ei]
+            ei += 1
+            let fits: bool = true
+            let k: i32 = 0
+            while k < found {
+                if tone == out[k.to_u64()] { fits = false }
+                k += 1
+            }
+            if fits {
+                out[found.to_u64()] = tone
+                found += 1
+            }
+        }
+    }
+}
+
+priv fn anchor_index(midi: i32) -> i32 {
+    let i: i32 = 0
+    while i + 1 < 6 && 2 * midi > ANCHORS[i.to_u64()] + ANCHORS[(i + 1).to_u64()] {
+        i += 1
+    }
+    i
+}
+
+priv fn anchor_midi(midi: i32) -> i32 {
+    ANCHORS[anchor_index(midi).to_u64()]
+}
+
+priv fn ratio_for_midi(midi: i32) -> f32 {
+    let a: i32 = anchor_midi(midi)
+    let diff: i32 = midi - a
+    if diff >= -60 && diff <= 60 {
+        std.f32.from_bits(RATIO_BITS[(diff + 60).to_u64()])
+    } else {
+        2.0f64.pow(diff.to_f64() / 12.0).to_f32()
+    }
+}
+
+priv fn pan_edge(ibuf: [i32], fbuf: [f32], edge: i32) -> f32 {
+    let e: u64 = edge.to_u64()
+    let a: i32 = ibuf[OFF_E_A + e]
+    let b: i32 = ibuf[OFF_E_B + e]
+    let xa: f32 = fbuf[FOFF_V_X + a.to_u64()]
+    let xb: f32 = fbuf[FOFF_V_X + b.to_u64()]
+    let width: f32 = fbuf[FH_WIDTH]
+    let sum: f32 = xa + xb
+    let avg: f32 = sum / width
+    0.5f32 * (avg - 1.0f32)
+}
+
+priv fn edge_between(ibuf: [i32], a: i32, b: i32) -> i32 {
+    let v: u64 = a.to_u64()
+    let start: i32 = ibuf[OFF_V_INC_OFF + v]
+    let end: i32 = ibuf[OFF_V_INC_OFF + v + 1u64]
+    let inc_len: i32 = ibuf[H_INC_EDGES_LEN]
+    if start >= 0 && end >= start && end <= inc_len {
+        let j: i32 = start
+        while j < end {
+            let e: i32 = ibuf[OFF_V_INC_EDGES + j.to_u64()]
+            let eu: u64 = e.to_u64()
+            if ibuf[OFF_E_A + eu] + ibuf[OFF_E_B + eu] - a == b { return e }
+            j += 1
+        }
+    }
+    let ec: i32 = ibuf[H_E_COUNT]
+    let e2: i32 = 0
+    while e2 < ec {
+        let eu: u64 = e2.to_u64()
+        let u: i32 = ibuf[OFF_E_A + eu]
+        let w: i32 = ibuf[OFF_E_B + eu]
+        if (u == a && w == b) || (u == b && w == a) { return e2 }
+        e2 += 1
+    }
+    -1
+}
+
+priv fn voicing_range(ibuf: [i32], size: i32, ordinal: i32, mut out: [i32]) -> bool {
+    let s: i32 = 0
+    while s < size {
+        let from: i32 = ibuf[OFF_M_STEP_FIRST_EDGE + s.to_u64()]
+        let cnt: i32 = ibuf[OFF_M_STEP_EDGE_COUNT + s.to_u64()]
+        let to: i32 = from + cnt
+        if ordinal >= from && ordinal < to {
+            let o0: i32 = ibuf[OFF_M_STEP_NOTE_OFF + s.to_u64()]
+            let o1: i32 = ibuf[OFF_M_STEP_NOTE_OFF + (s + 1).to_u64()]
+            if cnt > 1 {
+                out[0] = o0 + (ordinal - from)
+                out[1] = 1
+            } else {
+                out[0] = o0
+                out[1] = o1 - o0
+            }
+            return true
+        }
+        s += 1
+    }
+    out[0] = 0
+    out[1] = 0
+    false
+}
+
+priv fn find_solution_ordinal(ibuf: [i32], edge: i32) -> i32 {
+    let n: i32 = ibuf[H_MUSIC_EDGE_COUNT]
+    let i: i32 = 0
+    while i < n {
+        if ibuf[OFF_M_EDGES + i.to_u64()] == edge { return i }
+        i += 1
+    }
+    -1
+}
+
+priv fn find_step_for_ordinal(ibuf: [i32], ordinal: i32) -> i32 {
+    let size: i32 = ibuf[H_MUSIC_STEPS]
+    let i: i32 = 0
+    while i < size {
+        let from: i32 = ibuf[OFF_M_STEP_FIRST_EDGE + i.to_u64()]
+        let cnt: i32 = ibuf[OFF_M_STEP_EDGE_COUNT + i.to_u64()]
+        if ordinal >= from && ordinal < from + cnt { return i }
+        i += 1
+    }
+    -1
+}
+
+// ── Music.compose ────────────────────────────────────────────────────────────
+
+pub fn compose_music(mut ibuf: [i32], mut fbuf: [f32], scene: i32, style: i32, after_hours: bool) -> i32 {
+    let route_len: i32 = ibuf[H_SOL_ROUTE_LEN]
+    let n: i32 = route_len - 1
+    let e_total: i32 = ibuf[H_E_COUNT]
+    let board_seed: i64 = seed_from_halves(ibuf[H_SEED_LO], ibuf[H_SEED_HI])
+    let rh: i32 = route_hash(ibuf, route_len)
+    let seed: i64 = phrase_seed(board_seed, rh, scene)
+    ibuf[H_PHRASE_SEED_LO] = seed_lo(seed)
+    ibuf[H_PHRASE_SEED_HI] = seed_hi(seed)
+    ibuf[H_SCENE] = scene
+    ibuf[H_STYLE] = style
+    ibuf[H_AFTER_HOURS] = if after_hours { 1 } else { 0 }
+
+    let lead: i32 = if scene == 6 && !after_hours { 10 } else { scene }
+    let minor: bool = scene == 1 || scene == 4 || scene == 6 || scene == 8
+    let key: i32 = TONIC[scene.to_u64()]
+    let tempo: i32 = TEMPO[scene.to_u64()]
+
+    let count: i32 = if n <= SOLO_LIMIT {
+        n
+    } else if n <= 120 {
+        music_round_f32(n.to_f32() / 2.25f32)
+    } else {
+        let denom: f32 = if n > 120 { 2.8f32 } else { 2.25f32 }
+        let c: i32 = music_round_f32(n.to_f32() / denom)
+        if c < MAX_BEATS_C { c } else { MAX_BEATS_C }
+    }
+    let size: i32 = count
+
+    let first: [i32; 65] = [0; 65]
+    let fi: i32 = 0
+    while fi <= count {
+        let v: i64 = (fi.to_i64() * n.to_i64()) / count.to_i64()
+        first[fi.to_u64()] = v.to_i32()
+        fi += 1
+    }
+
+    let ord: i32 = 0
+    while ord < n {
+        let va: i32 = ibuf[OFF_SOL_ROUTE + ord.to_u64()]
+        let vb: i32 = ibuf[OFF_SOL_ROUTE + (ord + 1).to_u64()]
+        let e: i32 = edge_between(ibuf, va, vb)
+        ibuf[OFF_M_EDGES + ord.to_u64()] = e
+        ord += 1
+    }
+
+    let outline: [f64; 64] = [0.0; 64]
+    let motion: [f64; 64] = [0.0; 64]
+    contour_prepare(ibuf, fbuf, n, count, first, mut outline, mut motion)
+
+    let degrees: [i32; 64] = [0; 64]
+    let roots: [i32; 64] = [0; 64]
+    let slots: [i32; 64] = [0; 64]
+    let theme: [i32; 12] = [FREE; 12]
+    let back: [i32; 132] = [0; 132]
+    let cost: [f64; 11] = [0.0; 11]
+    let next: [f64; 11] = [0.0; 11]
+
+    let a_ms: [i32; 64] = [0; 64]
+    let a_melody: [i32; 64] = [0; 64]
+    let a_bass: [i32; 64] = [0; 64]
+    let a_third: [i32; 64] = [0; 64]
+    let a_fifth: [i32; 64] = [0; 64]
+    let a_seventh: [i32; 64] = [0; 64]
+    let a_slot: [i32; 64] = [0; 64]
+    let a_bar_end: [i32; 64] = [0; 64]
+    let a_strength: [f32; 64] = [0.0f32; 64]
+    let lengths: [i32; 64] = [0; 64]
+    let counts: [i32; 4] = [0; 4]
+    let pitches: [i32; 7] = [0; 7]
+
+    let rng: JavaRandom = java_rng_new(seed)
+    let cad: i32 = floor_mod_i32(java_long_hash(seed), 4)
+    let cadence_start: i32 = cadence_val(cad, 0, 1)
+
+    let phrases: i32 = if count <= 19 {
+        1
+    } else {
+        let denom: f32 = if count > 96 { 17.0f32 } else { 15.5f32 }
+        let p: i32 = music_round_f32(count.to_f32() / denom)
+        if p < 2 { 2 } else { p }
+    }
+    let pi: i32 = 0
+    while pi < phrases {
+        lengths[pi.to_u64()] = count / phrases
+        pi += 1
+    }
+    let rem: i32 = count % phrases
+    let ri: i32 = 0
+    while ri < rem {
+        lengths[ri.to_u64()] += 1
+        ri += 1
+    }
+    if phrases >= 4 && lengths[(phrases - 1).to_u64()] >= 15 {
+        lengths[(phrases - 1).to_u64()] -= 1
+        lengths[(phrases - 2).to_u64()] += 1
+    }
+
+    let hook: i32 = floor_mod_i64(seed, 3i64).to_i32()
+    let hook_rhythm: i32 = java_rng_next_int(mut rng, 4)
+    let answer: i32 = java_rng_next_int(mut rng, 2)
+    let t_off: i32 = java_rng_next_int(mut rng, 7) - 3
+    let eighth0: f64 = 20000.0 / (tempo + t_off).to_f64()
+    let eighth: f64 = eighth0 * (if style == 0 { 0.85 } else { 1.16 })
+
+    let clock: f64 = 0.0
+    let out: i32 = 0
+    let phrase: i32 = 0
+    while phrase < phrases {
+        let last: bool = phrase == phrases - 1
+        let theme_idx: i32 = opening_for(phrase, phrases, hook, 3)
+        let return_home: bool = theme_idx >= 0
+        let book_row: i32 = 0
+        if !return_home {
+            book_row = 2 + java_rng_next_int(mut rng, 3)
+        }
+        let closing_row: i32 = if last { -1 } else { (phrase + answer) % 2 }
+        alloc_counts(lengths[phrase.to_u64()], last, mut counts)
+        let pair_start: i32 = out
+        let bar: i32 = 0
+        while bar < 4 {
+            let bsize: i32 = counts[bar.to_u64()]
+            if bsize != 0 {
+                let s: i32 = 0
+                while s < 7 {
+                    if bar < 2 {
+                        if return_home {
+                            pitches[s.to_u64()] = theme_val(scene, theme_idx, bar, s)
+                        } else {
+                            pitches[s.to_u64()] = book_val(minor, book_row, bar, s)
+                        }
+                    } else {
+                        if last {
+                            pitches[s.to_u64()] = cadence_val(cad, bar - 2, s)
+                        } else {
+                            pitches[s.to_u64()] = book_val(minor, closing_row, bar - 2, s)
+                        }
+                    }
+                    s += 1
+                }
+                let resolving: bool = last && bar >= 2
+                let root: i32 = if resolving { pitches[0] } else { arr_root(scene, phrase, bar, return_home, pitches[0]) }
+                let bass_p: i32 = phrase_pitch(key, minor, root) - 24
+                if bass_p < 36 { bass_p += 12 }
+                let third_p: i32 = phrase_pitch(key, minor, root + 2) - 12
+                let fifth_p: i32 = phrase_pitch(key, minor, root + 4) - 12
+                let seventh_p: i32 = phrase_pitch(key, minor, root + 6) - 12
+                let dominant: bool = minor && resolving && root == 4
+                if dominant { third_p += 1 }
+                let pattern: i32 = 0
+                if bar < 2 && return_home {
+                    pattern = (hook_rhythm + bar) % 4
+                } else {
+                    pattern = java_rng_next_int(mut rng, 4)
+                }
+                if last && bar == 2 { pattern = 0 }
+                let order_row: i32 = if resolving { 2 } else { arr_order_row(scene, pattern, pattern) }
+                let mask: i32 = 0
+                let j: i32 = 0
+                while j < bsize {
+                    let ov: i32 = order_at(order_row, j.to_u64())
+                    mask |= 1 << ov
+                    j += 1
+                }
+                let bar_length: i32 = if last && bar == 3 { 3 } else { 6 }
+                let pulse: f64 = eighth * (if last && bar == 2 { 1.085 } else { 1.0 })
+                let bar_end: i32 = music_round_f64(clock + bar_length.to_f64() * pulse).to_i32()
+                let echo: bool = scene == 0 && return_home && bar == 1 && bsize == 3 && counts[0] == bsize
+                let slot_i: i32 = 0
+                while slot_i < 6 {
+                    if (mask & (1 << slot_i)) != 0 {
+                        let degree: i32 = pitches[(slot_i + 1).to_u64()]
+                        let melody: i32 = phrase_pitch(key, minor, degree)
+                        if dominant && floor_mod_i32(degree, 7) == 6 { melody += 1 }
+                        let performed: i32 = if echo { a_slot[(out - bsize).to_u64()] } else { slot_i }
+                        let pos: f64 = arr_position(scene, pattern, performed, style)
+                        let time: f64 = clock + pulse * pos
+                        let accent: f32 = arr_accent(scene, performed)
+                        if !return_home { accent = accent * 1.06f32 }
+                        if bar == 3 && !last { accent = accent * 0.9f32 }
+                        degrees[out.to_u64()] = degree
+                        roots[out.to_u64()] = root
+                        slots[out.to_u64()] = (bar % 2) * 6 + slot_i
+                        a_ms[out.to_u64()] = music_round_f64(time).to_i32()
+                        a_melody[out.to_u64()] = melody
+                        a_bass[out.to_u64()] = bass_p
+                        a_third[out.to_u64()] = third_p
+                        a_fifth[out.to_u64()] = fifth_p
+                        a_seventh[out.to_u64()] = seventh_p
+                        a_slot[out.to_u64()] = performed
+                        a_bar_end[out.to_u64()] = bar_end
+                        a_strength[out.to_u64()] = accent
+                        out += 1
+                    }
+                    slot_i += 1
+                }
+                clock = bar_end.to_f64()
+                let opening_done: bool = bar == 1 || (bar == 0 && counts[1] == 0)
+                if opening_done || (bar == 3 && !last) {
+                    let reprise: bool = bar == 1 && phrase > 0 && theme_idx == hook
+                    let before_reprise: bool = bar == 3 && opening_for(phrase + 1, phrases, hook, 3) == hook
+                    contour_write(mut degrees, roots, slots, mut theme, mut back, mut cost, mut next,
+                        outline, motion, a_ms, mut a_melody, a_bass, a_third, a_fifth, a_seventh,
+                        a_slot, a_bar_end, a_strength, pair_start, out, count, key, minor, reprise,
+                        before_reprise, scene, cadence_start)
+                    pair_start = out
+                }
+            }
+            bar += 1
+        }
+        phrase += 1
+    }
+
+    let duration: i32 = music_round_f64(clock + eighth * 0.75).to_i32()
+    if style == 0 && duration > UPBEAT_SCORE_MS {
+        let ratio: f64 = UPBEAT_SCORE_MS.to_f64() / duration.to_f64()
+        let ai: i32 = 0
+        while ai < count {
+            a_ms[ai.to_u64()] = music_round_f64(a_ms[ai.to_u64()].to_f64() * ratio).to_i32()
+            a_bar_end[ai.to_u64()] = music_round_f64(a_bar_end[ai.to_u64()].to_f64() * ratio).to_i32()
+            ai += 1
+        }
+        duration = UPBEAT_SCORE_MS
+    }
+
+    let edge_ord: [i32; 16384] = [-1; 16384]
+    let step_cursor: i32 = 0
+    let perc_count: i32 = 0
+    let preview_size: i32 = size
+    let bars_count: i32 = 0
+
+    let step: i32 = 0
+    while step < size {
+        let from: i32 = first[step.to_u64()]
+        let to: i32 = first[(step + 1).to_u64()]
+        let length: i32 = to - from
+        let ams: i32 = a_ms[step.to_u64()]
+        let slot: i32 = a_slot[step.to_u64()]
+        let interval: i32 = (if step + 1 == size { duration } else { a_ms[(step + 1).to_u64()] }) - ams
+        let down: bool = slot == 0
+        if down {
+            bars_count += 1
+            if bars_count == 3 { preview_size = step }
+        }
+        let strong: bool = arr_strong(scene, slot)
+        let bass_beat: bool = arr_bass_beat(scene, slot)
+        if step + 1 < size {
+            let acc: i32 = arr_accent_sound(scene, slot)
+            if acc >= 0 {
+                ibuf[OFF_M_PERC_TIME + perc_count.to_u64()] = ams
+                ibuf[OFF_M_PERC_KIND + perc_count.to_u64()] = acc
+                ibuf[OFF_M_PERC_STEP + perc_count.to_u64()] = step
+                fbuf[FOFF_M_PERC_GAIN + perc_count.to_u64()] = if style == 0 { 1.0f32 } else { 0.54f32 }
+                fbuf[FOFF_M_PERC_PAN + perc_count.to_u64()] = 0.0f32
+                perc_count += 1
+            }
+        }
+        let voices: i32 = if length > 1 { length } else if down { 3 } else if strong { 2 } else { 1 }
+        let v_from: i32 = ibuf[OFF_SOL_ROUTE + from.to_u64()]
+        let v_to: i32 = ibuf[OFF_SOL_ROUTE + to.to_u64()]
+        let ya: f32 = fbuf[FOFF_V_Y + v_from.to_u64()]
+        let yb: f32 = fbuf[FOFF_V_Y + v_to.to_u64()]
+        let rising: bool = ya > yb
+        let pitch_count: i32 = if voices < CHORD_TONES_C { voices } else { CHORD_TONES_C }
+        let pitches4: [i32; 4] = [0; 4]
+        voice_pitches(a_melody[step.to_u64()], a_bass[step.to_u64()], a_third[step.to_u64()],
+            a_fifth[step.to_u64()], a_seventh[step.to_u64()], slot, pitch_count, rising,
+            scene, bass_beat, mut pitches4)
+        ibuf[OFF_M_STEP_FIRST_EDGE + step.to_u64()] = from
+        ibuf[OFF_M_STEP_EDGE_COUNT + step.to_u64()] = length
+        ibuf[OFF_M_STEP_ONSET + step.to_u64()] = ams
+        ibuf[OFF_M_STEP_NOTE_OFF + step.to_u64()] = step_cursor
+        let j: i32 = 0
+        while j < voices {
+            let rank: i32 = if length > 1 && rising { voices - 1 - j } else { j }
+            let part: i32 = rank % CHORD_TONES_C
+            let layer: i32 = rank / CHORD_TONES_C
+            let copies: i32 = 1 + (voices - 1 - part) / CHORD_TONES_C
+            let edge_pos: i32 = from + (if length > 1 { j } else { 0 })
+            let edge: i32 = ibuf[OFF_M_EDGES + edge_pos.to_u64()]
+            let bass: bool = part == 1 && bass_beat
+            let inst: i32 = arr_voice(scene, lead, style, part, bass, strong)
+            let gain: f32 = arr_gain(scene, part, bass, strong)
+            let hold: i32 = arr_hold(scene, style, part, bass, interval, a_bar_end[step.to_u64()] - ams)
+            if step == size - 1 { hold = interval + 600 }
+            let stereo: f32 = pan_edge(ibuf, fbuf, edge) * 0.45f32 +
+                (if part == 0 { 0.0f32 } else if part == 1 { -0.22f32 } else { 0.24f32 })
+            if copies > 1 {
+                inst = arr_layer_voice(scene, inst, part, layer)
+                gain = gain * arr_layer_gain(scene, layer, copies)
+                if layer > 0 {
+                    stereo = stereo + (if layer % 2 == 0 { -0.26f32 } else { 0.26f32 })
+                }
+            }
+            let ngain: f32 = gain * a_strength[step.to_u64()]
+            let midi: i32 = pitches4[part.to_u64()]
+            let nidx: u64 = step_cursor.to_u64()
+            ibuf[OFF_M_STEP_NOTE_INST + nidx] = inst
+            ibuf[OFF_M_STEP_NOTE_MIDI + nidx] = midi
+            ibuf[OFF_M_STEP_NOTE_ANCHOR + nidx] = anchor_midi(midi)
+            ibuf[OFF_M_STEP_NOTE_HOLD + nidx] = hold
+            fbuf[FOFF_M_STEP_NOTE_GAIN + nidx] = ngain
+            fbuf[FOFF_M_STEP_NOTE_PAN + nidx] = stereo
+            fbuf[FOFF_M_STEP_NOTE_RATIO + nidx] = ratio_for_midi(midi)
+            edge_ord[edge.to_u64()] = edge_pos
+            ibuf[OFF_M_EDGES + edge_pos.to_u64()] = edge
+            ibuf[OFF_M_EDGE_TIME + edge_pos.to_u64()] = ams
+            step_cursor += 1
+            j += 1
+        }
+        ibuf[OFF_M_STEP_NOTE_OFF + (step + 1).to_u64()] = step_cursor
+        step += 1
+    }
+    ibuf[OFF_M_STEP_ONSET + size.to_u64()] = duration
+    ibuf[OFF_M_STEP_NOTE_OFF + size.to_u64()] = step_cursor
+    ibuf[H_STEP_NOTE_TOTAL] = step_cursor
+
+    let tap_rng: JavaRandom = java_rng_new(seed)
+    let cursor: i32 = 0
+    let edge: i32 = 0
+    while edge < e_total {
+        let eu: u64 = edge.to_u64()
+        ibuf[OFF_M_TAP_NOTE_OFF + eu] = cursor
+        let vrange: [i32; 2] = [0; 2]
+        let is_unused: bool = false
+        let offset: f32 = 0.0f32
+        let source_start: i32 = 0
+        let source_count: i32 = 0
+        let eord: i32 = edge_ord[eu]
+        if eord >= 0 {
+            let _ok: bool = voicing_range(ibuf, size, eord, mut vrange)
+            source_start = vrange[0]
+            source_count = vrange[1]
+        } else {
+            is_unused = true
+            let src_ord: i32 = java_rng_next_int(mut tap_rng, n)
+            let _ok2: bool = voicing_range(ibuf, size, src_ord, mut vrange)
+            source_start = vrange[0]
+            source_count = vrange[1]
+            let src_pan0: f32 = fbuf[FOFF_M_STEP_NOTE_PAN + source_start.to_u64()]
+            offset = pan_edge(ibuf, fbuf, edge) * 0.45f32 - src_pan0
+        }
+        let k: i32 = 0
+        while k < source_count {
+            let src_idx: u64 = (source_start + k).to_u64()
+            let dst_idx: u64 = (cursor + k).to_u64()
+            if cursor + k < MAX_TAP_NOTES_C {
+                ibuf[OFF_M_TAP_NOTE_INST + dst_idx] = ibuf[OFF_M_STEP_NOTE_INST + src_idx]
+                ibuf[OFF_M_TAP_NOTE_MIDI + dst_idx] = ibuf[OFF_M_STEP_NOTE_MIDI + src_idx]
+                ibuf[OFF_M_TAP_NOTE_ANCHOR + dst_idx] = ibuf[OFF_M_STEP_NOTE_ANCHOR + src_idx]
+                ibuf[OFF_M_TAP_NOTE_HOLD + dst_idx] = ibuf[OFF_M_STEP_NOTE_HOLD + src_idx]
+                fbuf[FOFF_M_TAP_NOTE_GAIN + dst_idx] = fbuf[FOFF_M_STEP_NOTE_GAIN + src_idx]
+                let base_pan: f32 = fbuf[FOFF_M_STEP_NOTE_PAN + src_idx]
+                fbuf[FOFF_M_TAP_NOTE_PAN + dst_idx] = if is_unused { base_pan + offset } else { base_pan }
+                fbuf[FOFF_M_TAP_NOTE_RATIO + dst_idx] = fbuf[FOFF_M_STEP_NOTE_RATIO + src_idx]
+            }
+            k += 1
+        }
+        cursor += source_count
+        edge += 1
+    }
+    ibuf[OFF_M_TAP_NOTE_OFF + e_total.to_u64()] = cursor
+    ibuf[H_TAP_NOTE_TOTAL] = cursor
+
+    ibuf[H_MUSIC_LEAD] = lead
+    ibuf[H_MUSIC_KEY] = key
+    ibuf[H_MUSIC_TEMPO] = tempo
+    ibuf[H_MUSIC_MINOR] = if minor { 1 } else { 0 }
+    ibuf[H_MUSIC_GROUPED] = if n > SOLO_LIMIT { 1 } else { 0 }
+    ibuf[H_MUSIC_STEPS] = size
+    ibuf[H_MUSIC_PREVIEW_SIZE] = preview_size
+    ibuf[H_MUSIC_RES_MS] = duration
+    ibuf[H_MUSIC_EDGE_COUNT] = n
+    ibuf[H_MUSIC_PERC_COUNT] = perc_count
+    ibuf[H_MUSIC_ENS_COUNT] = 4
+    let ei: i32 = 0
+    while ei < 4 {
+        ibuf[OFF_M_ENSEMBLE + ei.to_u64()] = arr_ensemble_val(scene, ei)
+        ei += 1
+    }
+    ibuf[H_MUSIC_ROUTE_LEN] = route_len
+    size
+}
+
+// ── Chimes cues ──────────────────────────────────────────────────────────────
+
+priv fn cue_add(mut ibuf: [i32], mut fbuf: [f32], count: i32, inst: i32, midi: i32,
+        hold: i32, delay: i32, gain: f32, pan: f32) -> i32 {
+    if count >= MAX_CUES.to_i32() { return count }
+    let idx: u64 = count.to_u64()
+    ibuf[OFF_CUES_INST + idx] = inst
+    ibuf[OFF_CUES_MIDI + idx] = midi
+    ibuf[OFF_CUES_ANCHOR + idx] = anchor_midi(midi)
+    ibuf[OFF_CUES_HOLD + idx] = hold
+    ibuf[OFF_CUES_DELAY + idx] = delay
+    fbuf[FOFF_CUES_GAIN + idx] = gain
+    fbuf[FOFF_CUES_PAN + idx] = pan
+    fbuf[FOFF_CUES_RATIO + idx] = ratio_for_midi(midi)
+    count + 1
+}
+
+pub fn emit_tap_cues(mut ibuf: [i32], mut fbuf: [f32], edge: i32, new_mark: i32, flags: i32) -> i32 {
+    let count: i32 = 0
+    let e_total: i32 = ibuf[H_E_COUNT]
+    if edge >= 0 && edge < e_total {
+        let e_u: u64 = edge.to_u64()
+        let start: i32 = ibuf[OFF_M_TAP_NOTE_OFF + e_u]
+        let end: i32 = ibuf[OFF_M_TAP_NOTE_OFF + (edge + 1).to_u64()]
+        let ncount: i32 = end - start
+        if ncount > 0 {
+            let first_inst: i32 = ibuf[OFF_M_TAP_NOTE_INST + start.to_u64()]
+            let first_midi: i32 = ibuf[OFF_M_TAP_NOTE_MIDI + start.to_u64()]
+            let first_hold: i32 = ibuf[OFF_M_TAP_NOTE_HOLD + start.to_u64()]
+            let first_gain: f32 = fbuf[FOFF_M_TAP_NOTE_GAIN + start.to_u64()]
+            let first_pan: f32 = fbuf[FOFF_M_TAP_NOTE_PAN + start.to_u64()]
+            if new_mark == MARK_LINE {
+                let tension: bool = (flags & FLAG_CONFLICT) != 0
+                if tension {
+                    let bm0: i32 = first_midi - 5
+                    let base_midi: i32 = if bm0 < 40 { 40 } else { bm0 }
+                    count = cue_add(mut ibuf, mut fbuf, count, 5, base_midi, 0, 0, 0.22f32, first_pan)
+                    count = cue_add(mut ibuf, mut fbuf, count, first_inst, first_midi, first_hold, 0,
+                        first_gain * 0.38f32, first_pan)
+                } else {
+                    let highest: i32 = 0
+                    let k: i32 = 0
+                    while k < ncount {
+                        let idx: u64 = (start + k).to_u64()
+                        let inst: i32 = ibuf[OFF_M_TAP_NOTE_INST + idx]
+                        let midi: i32 = ibuf[OFF_M_TAP_NOTE_MIDI + idx]
+                        let hold: i32 = ibuf[OFF_M_TAP_NOTE_HOLD + idx]
+                        let gain: f32 = fbuf[FOFF_M_TAP_NOTE_GAIN + idx]
+                        let pan: f32 = fbuf[FOFF_M_TAP_NOTE_PAN + idx]
+                        if midi > highest { highest = midi }
+                        let level: f32 = 1.0f32
+                        if ncount == 1 {
+                            let fg: f32 = if gain > 0.35f32 { gain } else { 0.35f32 }
+                            level = fg / gain
+                        }
+                        count = cue_add(mut ibuf, mut fbuf, count, inst, midi, hold, 0, gain * level, pan)
+                        k += 1
+                    }
+                    let ord: i32 = find_solution_ordinal(ibuf, edge)
+                    if ncount == 1 && ord >= 0 {
+                        let lead_inst: i32 = 0
+                        let lead_midi: i32 = 0
+                        let have: bool = false
+                        let step_i: i32 = find_step_for_ordinal(ibuf, ord)
+                        if step_i >= 0 {
+                            let s0: i32 = ibuf[OFF_M_STEP_NOTE_OFF + step_i.to_u64()]
+                            let s1: i32 = ibuf[OFF_M_STEP_NOTE_OFF + (step_i + 1).to_u64()]
+                            let m: i32 = s0
+                            while m < s1 {
+                                let mu: u64 = m.to_u64()
+                                let mi: i32 = ibuf[OFF_M_STEP_NOTE_MIDI + mu]
+                                if !have || mi > lead_midi {
+                                    have = true
+                                    lead_midi = mi
+                                    lead_inst = ibuf[OFF_M_STEP_NOTE_INST + mu]
+                                }
+                                m += 1
+                            }
+                        }
+                        if have && lead_midi != first_midi {
+                            count = cue_add(mut ibuf, mut fbuf, count, lead_inst, lead_midi, 0, 0, 0.20f32, first_pan)
+                            if lead_midi > highest { highest = lead_midi }
+                        }
+                    }
+                    let merged: bool = (flags & FLAG_MERGED) != 0
+                    let firefly: bool = (flags & FLAG_FIREFLY_LIT) != 0
+                    if merged {
+                        let bm1: i32 = highest + 7
+                        let bmid: i32 = if bm1 > 81 { 81 } else { bm1 }
+                        count = cue_add(mut ibuf, mut fbuf, count, first_inst, bmid, 0, 0, 0.24f32, first_pan)
+                    }
+                    if firefly {
+                        let sm1: i32 = highest + 12
+                        let smid: i32 = if sm1 > 86 { 86 } else { sm1 }
+                        count = cue_add(mut ibuf, mut fbuf, count, 2, smid, 0, 0, 0.26f32, first_pan)
+                    }
+                }
+            } else {
+                let inst: i32 = if new_mark == MARK_CROSS { 5 } else { 10 }
+                let gain: f32 = if new_mark == MARK_CROSS { 0.20f32 } else { 0.13f32 }
+                count = cue_add(mut ibuf, mut fbuf, count, inst, first_midi, 0, 0, gain, first_pan)
+            }
+        }
+    }
+    ibuf[H_TAP_CUE_COUNT] = count
+    count
+}
+
+pub fn emit_piano_preview_cues(mut ibuf: [i32], mut fbuf: [f32]) -> i32 {
+    let count: i32 = 0
+    let steps: i32 = ibuf[H_MUSIC_STEPS]
+    if steps > 0 {
+        let s0: i32 = ibuf[OFF_M_STEP_NOTE_OFF]
+        let s1: i32 = ibuf[OFF_M_STEP_NOTE_OFF + 1u64]
+        let ncount: i32 = s1 - s0
+        let k: i32 = 0
+        while k < ncount {
+            let idx: u64 = (s0 + k).to_u64()
+            let inst: i32 = ibuf[OFF_M_STEP_NOTE_INST + idx]
+            let midi: i32 = ibuf[OFF_M_STEP_NOTE_MIDI + idx]
+            let hold: i32 = ibuf[OFF_M_STEP_NOTE_HOLD + idx]
+            let gain: f32 = fbuf[FOFF_M_STEP_NOTE_GAIN + idx]
+            let pan: f32 = fbuf[FOFF_M_STEP_NOTE_PAN + idx]
+            let level: f32 = 1.0f32
+            if ncount == 1 {
+                let fg: f32 = if gain > 0.35f32 { gain } else { 0.35f32 }
+                level = fg / gain
+            }
+            count = cue_add(mut ibuf, mut fbuf, count, inst, midi, hold, 0, gain * level, pan)
+            k += 1
+        }
+    }
+    ibuf[H_TAP_CUE_COUNT] = count
+    count
+}
+
+pub fn volume_gain(master: i32, channel: i32) -> f32 {
+    let m: i32 = if master < 0 { 0 } else if master > 100 { 100 } else { master }
+    let c: i32 = if channel < 0 { 0 } else if channel > 100 { 100 } else { channel }
+    (m * c).to_f32() / 10000.0f32
+}

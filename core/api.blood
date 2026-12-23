@@ -1,0 +1,247 @@
+namespace chimebound
+
+// C-ABI WebAssembly entrypoints for the deterministic Chimebound Blood core.
+// Zero unsafe, zero host imports, zero mutable globals.
+
+@export("cb_abi_magic")
+pub fn cb_abi_magic() -> i32 {
+    ABI_MAGIC
+}
+
+@export("cb_abi_version")
+pub fn cb_abi_version() -> i32 {
+    ABI_VERSION
+}
+
+@export("cb_ibuf_len")
+pub fn cb_ibuf_len() -> i32 {
+    IBUF_LEN.to_i32()
+}
+
+@export("cb_fbuf_len")
+pub fn cb_fbuf_len() -> i32 {
+    FBUF_LEN.to_i32()
+}
+
+@export("cb_generate")
+pub fn cb_generate(
+    mut ibuf: [i32],
+    mut fbuf: [f32],
+    pattern: i32,
+    variant: i32,
+    size: i32,
+    rule: i32,
+    difficulty: i32,
+    seed_lo_in: i32,
+    seed_hi_in: i32,
+    original: i32,
+    scene: i32,
+    style: i32,
+    after_hours: i32,
+    opening: i32
+) -> i32 {
+    ibuf[H_MAGIC] = ABI_MAGIC
+    ibuf[H_VERSION] = ABI_VERSION
+    ibuf[H_ERROR_CODE] = 0
+    let seed = seed_from_halves(seed_lo_in, seed_hi_in)
+    let rc = generate_puzzle(
+        mut ibuf,
+        mut fbuf,
+        pattern,
+        variant,
+        size,
+        rule,
+        difficulty,
+        seed,
+        original != 0
+    )
+    if rc != 0 {
+        ibuf[H_ERROR_CODE] = rc
+        return rc
+    }
+    play_init(mut ibuf, mut fbuf, opening != 0)
+    let _steps = compose_music(mut ibuf, mut fbuf, scene, style, after_hours != 0)
+    0
+}
+
+@export("cb_build_preview_mesh")
+pub fn cb_build_preview_mesh(
+    mut ibuf: [i32],
+    mut fbuf: [f32],
+    pattern: i32,
+    variant: i32,
+    size: i32,
+    original: i32
+) -> i32 {
+    build_board_mesh(mut ibuf, mut fbuf, pattern, variant, size, 0, 1i64, original != 0)
+}
+
+@export("cb_recompose_music")
+pub fn cb_recompose_music(
+    mut ibuf: [i32],
+    mut fbuf: [f32],
+    scene: i32,
+    style: i32,
+    after_hours: i32
+) -> i32 {
+    compose_music(mut ibuf, mut fbuf, scene, style, after_hours != 0)
+}
+
+@export("cb_tap_edge")
+pub fn cb_tap_edge(
+    mut ibuf: [i32],
+    mut fbuf: [f32],
+    edge: i32,
+    mode: i32
+) -> i32 {
+    let flags = play_apply_edge(mut ibuf, mut fbuf, edge, mode)
+    if (flags & FLAG_CHANGED) != 0 {
+        let new_mark = ibuf[OFF_E_MARK + edge.to_u64()]
+        let _cues = emit_tap_cues(mut ibuf, mut fbuf, edge, new_mark, flags)
+    } else {
+        ibuf[H_TAP_CUE_COUNT] = 0
+    }
+    flags
+}
+
+@export("cb_emit_piano_preview")
+pub fn cb_emit_piano_preview(mut ibuf: [i32], mut fbuf: [f32]) -> i32 {
+    emit_piano_preview_cues(mut ibuf, mut fbuf)
+}
+
+@export("cb_undo")
+pub fn cb_undo(mut ibuf: [i32], mut fbuf: [f32]) -> i32 {
+    play_undo(mut ibuf, mut fbuf)
+}
+
+@export("cb_redo")
+pub fn cb_redo(mut ibuf: [i32], mut fbuf: [f32]) -> i32 {
+    play_redo(mut ibuf, mut fbuf)
+}
+
+@export("cb_clear")
+pub fn cb_clear(mut ibuf: [i32], mut fbuf: [f32]) -> i32 {
+    play_clear(mut ibuf, mut fbuf)
+}
+
+@export("cb_hint")
+pub fn cb_hint(ibuf: [i32]) -> i32 {
+    play_hint(ibuf)
+}
+
+@export("cb_nudge")
+pub fn cb_nudge(mut ibuf: [i32]) -> i32 {
+    compute_nudge(mut ibuf)
+}
+
+@export("cb_load_marks")
+pub fn cb_load_marks(
+    mut ibuf: [i32],
+    mut fbuf: [f32],
+    marks_in: [i32],
+    closures_in: [i32],
+    moves: i32,
+    hints: i32
+) -> i32 {
+    play_load_marks(mut ibuf, mut fbuf, marks_in, closures_in, moves, hints)
+    ibuf[H_WIN_ROUTE_LEN]
+}
+
+@export("cb_pick_edge")
+pub fn cb_pick_edge(
+    ibuf: [i32],
+    fbuf: [f32],
+    px: f32,
+    py: f32,
+    cam_x: f32,
+    cam_y: f32,
+    zoom: f32,
+    unit: f32,
+    clip_l: f32,
+    clip_t: f32,
+    clip_r: f32,
+    clip_b: f32
+) -> i32 {
+    pick_edge(ibuf, fbuf, px, py, cam_x, cam_y, zoom, unit, clip_l, clip_t, clip_r, clip_b)
+}
+
+@export("cb_journey_spec")
+pub fn cb_journey_spec(level: i32, layout_ver: i32, mut out_i: [i32]) -> i32 {
+    journey_level_spec(level, layout_ver, mut out_i)
+}
+
+@export("cb_daily_spec")
+pub fn cb_daily_spec(epoch_day: i64, layout_ver: i32, mut out_i: [i32]) -> i32 {
+    daily_spec(epoch_day, layout_ver, mut out_i)
+}
+
+@export("cb_scene_colors")
+pub fn cb_scene_colors(scene: i32, mut out_i: [i32]) -> i32 {
+    scene_colors(scene, mut out_i)
+    7
+}
+
+@export("cb_theme_for")
+pub fn cb_theme_for(pattern: i32, variant: i32) -> i32 {
+    theme_for(pattern, variant)
+}
+
+@export("cb_volume_gain")
+pub fn cb_volume_gain(master: i32, channel: i32) -> f32 {
+    volume_gain(master, channel)
+}
+
+@export("cb_camera_limit")
+pub fn cb_camera_limit(offset: f32, base: f32, span: f32, center: f32) -> f32 {
+    camera_limit(offset, base, span, center)
+}
+
+@export("cb_camera_pinch")
+pub fn cb_camera_pinch(offset: f32, base: f32, anchor: f32, focus: f32, ratio: f32) -> f32 {
+    camera_pinch(offset, base, anchor, focus, ratio)
+}
+
+@export("cb_scene_layout")
+pub fn cb_scene_layout(
+    width: f32,
+    height: f32,
+    board_w: f32,
+    board_h: f32,
+    complete: i32,
+    hidden: f32,
+    board_top: f32,
+    mut out_f: [f32],
+    mut out_i: [i32]
+) -> i32 {
+    scene_layout_compute(
+        width,
+        height,
+        board_w,
+        board_h,
+        complete != 0,
+        hidden,
+        board_top,
+        mut out_f,
+        mut out_i
+    )
+    out_i[0]
+}
+
+@export("cb_celebration_step")
+pub fn cb_celebration_step(
+    mut ibuf: [i32],
+    mut fbuf: [f32],
+    scene: i32,
+    elapsed_ms: f32,
+    resolution_ms: f32,
+    width: f32,
+    height: f32,
+    seed: i32
+) -> i32 {
+    celebration_step(mut ibuf, mut fbuf, scene, elapsed_ms, resolution_ms, width, height, seed)
+}
+
+// Keep-alive cdylib root anchor.
+pub fn root() -> i32 {
+    ABI_MAGIC
+}

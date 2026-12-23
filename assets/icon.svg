@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="18 18 72 72" fill="none">
+  <defs>
+  <linearGradient id="skya" x1="30%" y1="0%" x2="70%" y2="100%"><stop stop-color="#1b4756"/><stop offset="1" stop-color="#071c32"/></linearGradient>
+  <linearGradient id="linea" gradientUnits="userSpaceOnUse" x1="33" y1="33" x2="75" y2="75"><stop stop-color="#fff199"/><stop offset="1" stop-color="#ff7b32"/></linearGradient>
+  <clipPath id="shapea"><rect x="18" y="18" width="72" height="72" rx="17.28"/></clipPath>
+  </defs>
+  <g clip-path="url(#shapea)"><rect width="108" height="108" fill="url(#skya)"/>
+  </g>
+  <path d="M33 47V61 M61 75H75V61 M47 33V75 M33 61H61" stroke="#568192" stroke-width="0.9" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M75 73.2a1.8 1.8 0 1 1 0 3.6a1.8 1.8 0 1 1 0 -3.6Z" fill="#568192"/>
+  <path d="M33 33 H75 V61 H61 V75 H33 V61 H47 V47 H33Z" stroke="url(#linea)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M54.3 45V49 M61 41V53 M67.7 44V50" stroke="#6df3d2" stroke-width="3.45" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M38.1 37.9 Q40 36.7 41.5 37.8 Q42.7 39.5 39.8 40.2 Q42.7 40.5 42 42.3 Q41.2 43.8 38.1 42.9 M66 66.6 Q67 64.5 69.3 65.6 Q71 67 68.7 69 L66 71 H70.3" stroke="#fff5d5" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M33 29.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z M61 29.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z M75 43.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z M61 57.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z M47 71.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z M47 43.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z M33 57.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z" fill="#ffa844"/>
+  <path d="M33 30.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z M61 30.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z M75 44.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z M61 58.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z M47 72.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z M47 44.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z M33 58.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z" fill="#fff7dd"/>
+</svg>

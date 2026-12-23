@@ -1,0 +1,8 @@
+Package {
+    name: "chimebound"
+    src: "."
+    entry: "chimebound.root"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["cb_*"] }
+}

@@ -1,0 +1,2136 @@
+namespace chimebound
+
+// Exact port of Generator.java (three-tier solver, search, clue pruning, nudge).
+
+// ── Persistent generator scratch ────────────────────────────────────────────
+const GEN_ORDER: u64 = 360544
+const GEN_INSIDE: u64 = 368736
+const GEN_EDGES: u64 = 376928
+const GEN_SAVED: u64 = 393312
+const GEN_CAND: u64 = 401504
+const GEN_REM: u64 = 409696
+const RNG_LO: u64 = 417880
+const RNG_HI: u64 = 417881
+const META_REGIONS: u64 = 417882
+const META_LEFT: u64 = 417883
+const GEN_CHECKS: u64 = 417884
+const GEN_RK: u64 = 417885
+const META_LASTEDGE: u64 = 417886
+const META_LASTFACE: u64 = 417887
+const META_LASTVERT: u64 = 417888
+
+// ── Grow-only scratch (reused by solver afterwards) ─────────────────────────
+const GROW_DEG: u64 = 417896
+const GROW_ADJ_OFF: u64 = 426088
+const GROW_ADJ_EDGES: u64 = 434281
+const GROW_OWNER: u64 = 467049
+const GROW_OPEN: u64 = 483433
+const GROW_DEFER: u64 = 499818
+const MAKE_PATH: u64 = 516203
+
+// ── Solver scratch ──────────────────────────────────────────────────────────
+const SOL_F1: u64 = 417896
+const SOL_PARENT: u64 = 434280
+const SOL_DIFF: u64 = 458856
+const SOL_VCOMP: u64 = 483432
+const SOL_VOTHER: u64 = 491624
+const SOL_QUEUE: u64 = 499816
+const SOL_STATE: u64 = 508008
+const SOL_BRANCH_A: u64 = 524392
+const SOL_BRANCH_B: u64 = 540776
+const SOL_DEG: u64 = 573545
+const SOL_SCORE: u64 = 581737
+const SOL_PICKS: u64 = 598121
+const SEARCH_ARENA: u64 = 614505
+const SEARCH_STRIDE: u64 = 256
+
+fn maxi(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+fn mini(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+// ── Java Random stored in ibuf ──────────────────────────────────────────────
+fn rng_load(ibuf: [i32]) -> JavaRandom {
+    JavaRandom { state: seed_from_halves(ibuf[RNG_LO], ibuf[RNG_HI]).to_u64() }
+}
+
+fn rng_store(mut ibuf: [i32], r: JavaRandom) {
+    let s: i64 = r.state.to_i64()
+    ibuf[RNG_LO] = seed_lo(s)
+    ibuf[RNG_HI] = seed_hi(s)
+}
+
+fn rng_seed(mut ibuf: [i32], seed: i64) {
+    ibuf[RNG_LO] = seed_lo(seed)
+    ibuf[RNG_HI] = seed_hi(seed)
+    let r: JavaRandom = java_rng_new(seed)
+    rng_store(mut ibuf, r)
+}
+
+fn rnd_int(mut ibuf: [i32], bound: i32) -> i32 {
+    let r: JavaRandom = rng_load(ibuf)
+    let v: i32 = java_rng_next_int(mut r, bound)
+    rng_store(mut ibuf, r)
+    v
+}
+
+fn rnd_double(mut ibuf: [i32]) -> f64 {
+    let r: JavaRandom = rng_load(ibuf)
+    let v: f64 = java_rng_next_double(mut r)
+    rng_store(mut ibuf, r)
+    v
+}
+
+fn rnd_float(mut ibuf: [i32]) -> f32 {
+    let r: JavaRandom = rng_load(ibuf)
+    let v: f32 = java_rng_next_float(mut r)
+    rng_store(mut ibuf, r)
+    v
+}
+
+fn shuffle_range(mut ibuf: [i32], base: u64, n: i32) {
+    let i: i32 = n - 1
+    while i > 0 {
+        let k: i32 = rnd_int(mut ibuf, i + 1)
+        let a: i32 = ibuf[base + i.to_u64()]
+        ibuf[base + i.to_u64()] = ibuf[base + k.to_u64()]
+        ibuf[base + k.to_u64()] = a
+        i -= 1
+    }
+}
+
+// ── Board group helpers ─────────────────────────────────────────────────────
+fn face_len(ibuf: [i32], f: i32) -> i32 {
+    ibuf[OFF_F_OFF + (f + 1).to_u64()] - ibuf[OFF_F_OFF + f.to_u64()]
+}
+
+fn face_edge(ibuf: [i32], f: i32, j: i32) -> i32 {
+    let off: i32 = ibuf[OFF_F_OFF + f.to_u64()]
+    ibuf[OFF_F_EDGES + (off + j).to_u64()]
+}
+
+fn face_count(ibuf: [i32], mark_off: u64, f: i32, mark: i32) -> i32 {
+    let off: i32 = ibuf[OFF_F_OFF + f.to_u64()]
+    let len: i32 = face_len(ibuf, f)
+    let n: i32 = 0
+    let k: i32 = 0
+    while k < len {
+        let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+        if ibuf[mark_off + e.to_u64()] == mark {
+            n += 1
+        }
+        k += 1
+    }
+    n
+}
+
+fn inc_start(ibuf: [i32], v: i32) -> u64 {
+    ibuf[OFF_V_INC_OFF + v.to_u64()].to_u64()
+}
+
+fn inc_end(ibuf: [i32], v: i32) -> u64 {
+    ibuf[OFF_V_INC_OFF + (v + 1).to_u64()].to_u64()
+}
+
+fn inc_count(ibuf: [i32], mark_off: u64, v: i32, mark: i32) -> i32 {
+    let s: u64 = inc_start(ibuf, v)
+    let e: u64 = inc_end(ibuf, v)
+    let n: i32 = 0
+    let q: u64 = s
+    while q < e {
+        let id: i32 = ibuf[OFF_V_INC_EDGES + q]
+        if ibuf[mark_off + id.to_u64()] == mark {
+            n += 1
+        }
+        q += 1
+    }
+    n
+}
+
+fn other_v(ibuf: [i32], e: i32, v: i32) -> i32 {
+    ibuf[OFF_E_A + e.to_u64()] + ibuf[OFF_E_B + e.to_u64()] - v
+}
+
+fn loop_ok(mut ibuf: [i32], state_off: u64) -> bool {
+    board_loop_to(mut ibuf, state_off, LOOP_ROUTE) != 0
+}
+
+fn dot_solved(mut ibuf: [i32], state_off: u64) -> bool {
+    let fcount: i32 = ibuf[H_F_COUNT]
+    let f: i32 = 0
+    while f < fcount {
+        let n: i32 = face_count(ibuf, state_off, f, MARK_LINE)
+        if !board_allows(ibuf[OFF_F_CLUE + f.to_u64()], n, n) {
+            return false
+        }
+        f += 1
+    }
+    loop_ok(mut ibuf, state_off)
+}
+
+// ── Grow ────────────────────────────────────────────────────────────────────
+fn splice_face(mut ibuf: [i32], f: i32, degree_off: u64, require_arc: bool) -> bool {
+    let off: i32 = ibuf[OFF_F_OFF + f.to_u64()]
+    let len: i32 = face_len(ibuf, f)
+    let turns: i32 = 0
+    let prev: i32 = ibuf[OFF_E_SOLUTION + ibuf[OFF_F_EDGES + (off + len - 1).to_u64()].to_u64()]
+    let k: i32 = 0
+    while k < len {
+        let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+        if ibuf[OFF_E_SOLUTION + e.to_u64()] != prev {
+            turns += 1
+        }
+        prev = ibuf[OFF_E_SOLUTION + e.to_u64()]
+        k += 1
+    }
+    if require_arc && turns != 2 {
+        return false
+    }
+    let k: i32 = 0
+    while k < len {
+        let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+        let d: i32 = if ibuf[OFF_E_SOLUTION + e.to_u64()] == MARK_LINE { -1 } else { 1 }
+        let u: i32 = ibuf[OFF_E_A + e.to_u64()]
+        let w: i32 = ibuf[OFF_E_B + e.to_u64()]
+        ibuf[degree_off + u.to_u64()] = ibuf[degree_off + u.to_u64()] + d
+        ibuf[degree_off + w.to_u64()] = ibuf[degree_off + w.to_u64()] + d
+        k += 1
+    }
+    let k: i32 = 0
+    while k < len {
+        let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+        let u: i32 = ibuf[OFF_E_A + e.to_u64()]
+        let w: i32 = ibuf[OFF_E_B + e.to_u64()]
+        if ibuf[degree_off + u.to_u64()] > 2 || ibuf[degree_off + w.to_u64()] > 2 {
+            let t: i32 = 0
+            while t < len {
+                let e2: i32 = ibuf[OFF_F_EDGES + (off + t).to_u64()]
+                let d: i32 = if ibuf[OFF_E_SOLUTION + e2.to_u64()] == MARK_LINE { 1 } else { -1 }
+                let u2: i32 = ibuf[OFF_E_A + e2.to_u64()]
+                let w2: i32 = ibuf[OFF_E_B + e2.to_u64()]
+                ibuf[degree_off + u2.to_u64()] = ibuf[degree_off + u2.to_u64()] + d
+                ibuf[degree_off + w2.to_u64()] = ibuf[degree_off + w2.to_u64()] + d
+                t += 1
+            }
+            return false
+        }
+        k += 1
+    }
+    let k: i32 = 0
+    while k < len {
+        let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+        ibuf[OFF_E_SOLUTION + e.to_u64()] = 1 - ibuf[OFF_E_SOLUTION + e.to_u64()]
+        k += 1
+    }
+    true
+}
+
+fn grow_adj(mut ibuf: [i32], F: i32) {
+    let flat: i32 = 0
+    let i: i32 = 0
+    while i < F {
+        ibuf[GROW_ADJ_OFF + i.to_u64()] = flat
+        flat += face_len(ibuf, i)
+        i += 1
+    }
+    ibuf[GROW_ADJ_OFF + F.to_u64()] = flat
+    let E: i32 = ibuf[H_E_COUNT]
+    let e: i32 = 0
+    while e < E {
+        ibuf[GROW_OWNER + e.to_u64()] = -1
+        e += 1
+    }
+    let oi: i32 = 0
+    while oi < F {
+        let i: i32 = ibuf[GEN_ORDER + oi.to_u64()]
+        let row: i32 = ibuf[GROW_ADJ_OFF + i.to_u64()]
+        let len: i32 = face_len(ibuf, i)
+        let j: i32 = 0
+        while j < len {
+            ibuf[GROW_ADJ_EDGES + (row + j).to_u64()] = -1
+            let e: i32 = face_edge(ibuf, i, j)
+            let k: i32 = ibuf[GROW_OWNER + e.to_u64()]
+            if k >= 0 {
+                ibuf[GROW_ADJ_EDGES + (row + j).to_u64()] = k
+                let krow: i32 = ibuf[GROW_ADJ_OFF + k.to_u64()]
+                let klen: i32 = face_len(ibuf, k)
+                let t: i32 = 0
+                while t < klen {
+                    if face_edge(ibuf, k, t) == e {
+                        ibuf[GROW_ADJ_EDGES + (krow + t).to_u64()] = i
+                    }
+                    t += 1
+                }
+            }
+            ibuf[GROW_OWNER + e.to_u64()] = i
+            j += 1
+        }
+        oi += 1
+    }
+}
+
+fn grow_frontier(mut ibuf: [i32], F: i32) {
+    ibuf[GROW_OPEN] = rnd_int(mut ibuf, F)
+    let pending: i32 = 1
+    let skipped: i32 = 0
+    let placed: i32 = 0
+    let limit: f64 = F.to_f64() * 0.59
+    while placed.to_f64() < limit && pending + skipped > 0 {
+        let f: i32 = -1
+        let have: bool = false
+        if pending > 0 {
+            let k: i32 = if rnd_float(mut ibuf) < 0.78f32 { pending - 1 } else { rnd_int(mut ibuf, pending) }
+            f = ibuf[GROW_OPEN + k.to_u64()]
+            ibuf[GROW_OPEN + k.to_u64()] = ibuf[GROW_OPEN + (pending - 1).to_u64()]
+            pending -= 1
+            if ibuf[GEN_INSIDE + f.to_u64()] != 0 {
+                continue
+            }
+            if face_count(ibuf, OFF_E_SOLUTION, f, MARK_LINE) > 1 {
+                ibuf[GROW_DEFER + skipped.to_u64()] = f
+                skipped += 1
+                continue
+            }
+            have = true
+        } else {
+            let k: i32 = rnd_int(mut ibuf, skipped)
+            f = ibuf[GROW_DEFER + k.to_u64()]
+            ibuf[GROW_DEFER + k.to_u64()] = ibuf[GROW_DEFER + (skipped - 1).to_u64()]
+            skipped -= 1
+            if ibuf[GEN_INSIDE + f.to_u64()] != 0 {
+                continue
+            }
+            have = true
+        }
+        if !have {
+            continue
+        }
+        if !splice_face(mut ibuf, f, GROW_DEG, placed > 0) {
+            continue
+        }
+        ibuf[GEN_INSIDE + f.to_u64()] = 1
+        placed += 1
+        let row: i32 = ibuf[GROW_ADJ_OFF + f.to_u64()]
+        let alen: i32 = face_len(ibuf, f)
+        shuffle_range(mut ibuf, GROW_ADJ_EDGES + row.to_u64(), alen)
+        let j: i32 = 0
+        while j < alen {
+            let next: i32 = ibuf[GROW_ADJ_EDGES + (row + j).to_u64()]
+            if next >= 0 && ibuf[GEN_INSIDE + next.to_u64()] == 0 {
+                ibuf[GROW_OPEN + pending.to_u64()] = next
+                pending += 1
+            }
+            j += 1
+        }
+    }
+}
+
+fn grow_region(mut ibuf: [i32], F: i32, V: i32, pattern: i32, variant: i32) {
+    let v: i32 = 0
+    while v < V {
+        ibuf[GROW_DEG + v.to_u64()] = 0
+        v += 1
+    }
+    grow_adj(mut ibuf, F)
+    if pattern >= 9 || variant != 0 {
+        grow_frontier(mut ibuf, F)
+        return
+    }
+    let last: i32 = -1
+    let step: i32 = 0
+    let limit: f64 = F.to_f64() * 0.59
+    while step.to_f64() < limit {
+        let chosen: i32 = -1
+        if last >= 0 && rnd_float(mut ibuf) < 0.86f32 {
+            let row: i32 = ibuf[GROW_ADJ_OFF + last.to_u64()]
+            let alen: i32 = face_len(ibuf, last)
+            shuffle_range(mut ibuf, GROW_ADJ_EDGES + row.to_u64(), alen)
+            let j: i32 = 0
+            while j < alen {
+                let f: i32 = ibuf[GROW_ADJ_EDGES + (row + j).to_u64()]
+                if f >= 0 && ibuf[GEN_INSIDE + f.to_u64()] == 0 &&
+                    face_count(ibuf, OFF_E_SOLUTION, f, MARK_LINE) == 1 &&
+                    splice_face(mut ibuf, f, GROW_DEG, true) {
+                    chosen = f
+                    j = alen
+                } else {
+                    j += 1
+                }
+            }
+        }
+        if chosen < 0 {
+            shuffle_range(mut ibuf, GEN_ORDER, F)
+            let oi: i32 = 0
+            while oi < F {
+                let f: i32 = ibuf[GEN_ORDER + oi.to_u64()]
+                if ibuf[GEN_INSIDE + f.to_u64()] == 0 &&
+                    (step == 0 || face_count(ibuf, OFF_E_SOLUTION, f, MARK_LINE) == 1) &&
+                    splice_face(mut ibuf, f, GROW_DEG, step > 0) {
+                    chosen = f
+                    oi = F
+                } else {
+                    oi += 1
+                }
+            }
+            if chosen < 0 {
+                let oi: i32 = 0
+                while oi < F {
+                    let f: i32 = ibuf[GEN_ORDER + oi.to_u64()]
+                    if ibuf[GEN_INSIDE + f.to_u64()] == 0 &&
+                        splice_face(mut ibuf, f, GROW_DEG, true) {
+                        chosen = f
+                        oi = F
+                    } else {
+                        oi += 1
+                    }
+                }
+            }
+        }
+        if chosen < 0 {
+            return
+        }
+        ibuf[GEN_INSIDE + chosen.to_u64()] = 1
+        last = chosen
+        step += 1
+    }
+}
+
+// ── Solver ──────────────────────────────────────────────────────────────────
+fn sol_root(mut ibuf: [i32], base: u64, x0: i32) -> i32 {
+    let x: i32 = x0
+    while ibuf[base + x.to_u64()] != x {
+        let p: i32 = ibuf[base + x.to_u64()]
+        let gp: i32 = ibuf[base + p.to_u64()]
+        ibuf[base + x.to_u64()] = gp
+        x = gp
+    }
+    x
+}
+
+fn solver_init(mut ibuf: [i32]) {
+    let E: i32 = ibuf[H_E_COUNT]
+    let F: i32 = ibuf[H_F_COUNT]
+    let V: i32 = ibuf[H_V_COUNT]
+    let e: i32 = 0
+    while e < E {
+        let eu: u64 = e.to_u64()
+        ibuf[SOL_F1 + eu] = ibuf[OFF_E_F1 + eu]
+        ibuf[SOL_PARENT + eu] = e
+        ibuf[SOL_DIFF + eu] = -1
+        e += 1
+    }
+    let v: i32 = 0
+    while v < V {
+        let b0: i32 = -1
+        let b1: i32 = -1
+        let count: i32 = 0
+        let s: u64 = inc_start(ibuf, v)
+        let en: u64 = inc_end(ibuf, v)
+        let q: u64 = s
+        while q < en {
+            let id: i32 = ibuf[OFF_V_INC_EDGES + q]
+            if ibuf[OFF_E_F1 + id.to_u64()] < 0 {
+                if count == 0 {
+                    b0 = id
+                } else if count == 1 {
+                    b1 = id
+                }
+                count += 1
+            }
+            q += 1
+        }
+        if count == 2 {
+            let r0: i32 = sol_root(mut ibuf, SOL_PARENT, b0)
+            let r1: i32 = sol_root(mut ibuf, SOL_PARENT, b1)
+            if r0 != r1 {
+                ibuf[SOL_PARENT + r1.to_u64()] = r0
+            }
+        }
+        v += 1
+    }
+    let next: i32 = F
+    let e: i32 = 0
+    while e < E {
+        let eu: u64 = e.to_u64()
+        if ibuf[OFF_E_F1 + eu] < 0 {
+            let r: i32 = sol_root(mut ibuf, SOL_PARENT, e)
+            if ibuf[SOL_DIFF + r.to_u64()] < 0 {
+                ibuf[SOL_DIFF + r.to_u64()] = next
+                next += 1
+            }
+            ibuf[SOL_F1 + eu] = ibuf[SOL_DIFF + r.to_u64()]
+        }
+        e += 1
+    }
+    ibuf[META_REGIONS] = next
+}
+
+fn tier1(mut ibuf: [i32], state_off: u64, stop_first: bool) -> i32 {
+    let V: i32 = ibuf[H_V_COUNT]
+    let F: i32 = ibuf[H_F_COUNT]
+    let progress: i32 = 0
+    let changed: bool = true
+    while changed {
+        changed = false
+        let v: i32 = 0
+        while v < V {
+            let lines: i32 = 0
+            let free: i32 = 0
+            let s: u64 = inc_start(ibuf, v)
+            let en: u64 = inc_end(ibuf, v)
+            let q: u64 = s
+            while q < en {
+                let e: i32 = ibuf[OFF_V_INC_EDGES + q]
+                let st: i32 = ibuf[state_off + e.to_u64()]
+                if st == MARK_LINE {
+                    lines += 1
+                } else if st == MARK_EMPTY {
+                    free += 1
+                }
+                q += 1
+            }
+            let high: i32 = lines + free
+            let star: bool = ibuf[OFF_V_STARS + v.to_u64()] != 0
+            if lines > 2 || (lines > 0 || star) && high < 2 {
+                return -1
+            }
+            if free != 0 {
+                let force: i32 = 0
+                if lines == 2 {
+                    force = MARK_CROSS
+                } else if (lines == 1 || star) && high == 2 {
+                    force = MARK_LINE
+                } else if lines == 0 && !star && free == 1 {
+                    force = MARK_CROSS
+                }
+                if force != 0 {
+                    let q: u64 = s
+                    while q < en {
+                        let e: i32 = ibuf[OFF_V_INC_EDGES + q]
+                        if ibuf[state_off + e.to_u64()] == MARK_EMPTY {
+                            ibuf[state_off + e.to_u64()] = force
+                            progress += 1
+                            changed = true
+                            if stop_first {
+                                ibuf[META_LASTEDGE] = e
+                                ibuf[META_LASTFACE] = -1
+                                ibuf[META_LASTVERT] = v
+                                return 1
+                            }
+                        }
+                        q += 1
+                    }
+                }
+            }
+            v += 1
+        }
+        let f: i32 = 0
+        while f < F {
+            let clue: i32 = ibuf[OFF_F_CLUE + f.to_u64()]
+            if clue != CLUE_BLANK {
+                let off: i32 = ibuf[OFF_F_OFF + f.to_u64()]
+                let len: i32 = face_len(ibuf, f)
+                let lines: i32 = 0
+                let free: i32 = 0
+                let k: i32 = 0
+                while k < len {
+                    let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+                    let st: i32 = ibuf[state_off + e.to_u64()]
+                    if st == MARK_LINE {
+                        lines += 1
+                    } else if st == MARK_EMPTY {
+                        free += 1
+                    }
+                    k += 1
+                }
+                let high: i32 = lines + free
+                let lo: i32 = 0
+                let hi: i32 = 0
+                if clue >= 0 {
+                    lo = clue
+                    hi = clue
+                } else {
+                    let parity: i32 = if clue == CLUE_EVEN { 0 } else { 1 }
+                    lo = lines + ((lines ^ parity) & 1)
+                    hi = high - ((high ^ parity) & 1)
+                }
+                if lo > high || hi < lines || hi < lo {
+                    return -1
+                }
+                if free != 0 && (hi == lines || lo == high) {
+                    let force: i32 = if hi == lines { MARK_CROSS } else { MARK_LINE }
+                    let k: i32 = 0
+                    while k < len {
+                        let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+                        if ibuf[state_off + e.to_u64()] == MARK_EMPTY {
+                            ibuf[state_off + e.to_u64()] = force
+                            progress += 1
+                            changed = true
+                            if stop_first {
+                                ibuf[META_LASTEDGE] = e
+                                ibuf[META_LASTFACE] = f
+                                ibuf[META_LASTVERT] = -1
+                                return 1
+                            }
+                        }
+                        k += 1
+                    }
+                }
+            }
+            f += 1
+        }
+    }
+    progress
+}
+
+fn p_find(mut ibuf: [i32], x: i32) -> i32 {
+    if ibuf[SOL_PARENT + x.to_u64()] == x {
+        return x
+    }
+    let px: i32 = ibuf[SOL_PARENT + x.to_u64()]
+    let r: i32 = p_find(mut ibuf, px)
+    ibuf[SOL_DIFF + x.to_u64()] = ibuf[SOL_DIFF + x.to_u64()] ^ ibuf[SOL_DIFF + px.to_u64()]
+    ibuf[SOL_PARENT + x.to_u64()] = r
+    r
+}
+
+fn p_union(mut ibuf: [i32], a: i32, b: i32, rel: i32) -> bool {
+    let ra: i32 = p_find(mut ibuf, a)
+    let rb: i32 = p_find(mut ibuf, b)
+    let cur: i32 = ibuf[SOL_DIFF + a.to_u64()] ^ ibuf[SOL_DIFF + b.to_u64()]
+    if ra == rb {
+        return cur == rel
+    }
+    ibuf[SOL_PARENT + rb.to_u64()] = ra
+    ibuf[SOL_DIFF + rb.to_u64()] = cur ^ rel
+    true
+}
+
+fn shared_face(ibuf: [i32], e1: i32, e2: i32) -> i32 {
+    let F: i32 = ibuf[H_F_COUNT]
+    let a0: i32 = ibuf[OFF_E_F0 + e1.to_u64()]
+    let a1: i32 = ibuf[SOL_F1 + e1.to_u64()]
+    let b0: i32 = ibuf[OFF_E_F0 + e2.to_u64()]
+    let b1: i32 = ibuf[SOL_F1 + e2.to_u64()]
+    if a0 < F && (a0 == b0 || a0 == b1) {
+        return a0
+    }
+    if a1 < F && (a1 == b0 || a1 == b1) {
+        return a1
+    }
+    -1
+}
+
+priv fn apply_pair(mut ibuf: [i32], state_off: u64, f: i32, e1: i32, e2: i32,
+              same: bool, v: i32, stop_first: bool) -> i32 {
+    let clue: i32 = ibuf[OFF_F_CLUE + f.to_u64()]
+    if clue == CLUE_BLANK {
+        return 0
+    }
+    if ibuf[state_off + e1.to_u64()] != MARK_EMPTY ||
+        ibuf[state_off + e2.to_u64()] != MARK_EMPTY {
+        return 0
+    }
+    let off: i32 = ibuf[OFF_F_OFF + f.to_u64()]
+    let len: i32 = face_len(ibuf, f)
+    let lines: i32 = 0
+    let free: i32 = 0
+    let k: i32 = 0
+    while k < len {
+        let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+        let st: i32 = ibuf[state_off + e.to_u64()]
+        if st == MARK_LINE {
+            lines += 1
+        } else if st == MARK_EMPTY {
+            free += 1
+        }
+        k += 1
+    }
+    let rem: i32 = free - 2
+    if same {
+        let zero_ok: bool = board_allows(clue, lines, lines + rem)
+        let two_ok: bool = board_allows(clue, lines + 2, lines + rem + 2)
+        if !zero_ok && !two_ok {
+            return -1
+        }
+        if zero_ok != two_ok {
+            let force: i32 = if two_ok { MARK_LINE } else { MARK_CROSS }
+            ibuf[state_off + e1.to_u64()] = force
+            ibuf[state_off + e2.to_u64()] = force
+            if stop_first {
+                ibuf[META_LASTEDGE] = e1
+                ibuf[META_LASTFACE] = f
+                ibuf[META_LASTVERT] = v
+            }
+            return 2
+        }
+    } else {
+        let low: i32 = lines + 1
+        let high: i32 = low + rem
+        let lo: i32 = 0
+        let hi: i32 = 0
+        if clue >= 0 {
+            lo = clue
+            hi = clue
+        } else {
+            let parity: i32 = if clue == CLUE_EVEN { 0 } else { 1 }
+            lo = low + ((low ^ parity) & 1)
+            hi = high - ((high ^ parity) & 1)
+        }
+        if lo > high || hi < low || hi < lo {
+            return -1
+        }
+        if rem > 0 && (hi == low || lo == high) {
+            let force: i32 = if hi == low { MARK_CROSS } else { MARK_LINE }
+            let progress: i32 = 0
+            let k: i32 = 0
+            while k < len {
+                let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+                if ibuf[state_off + e.to_u64()] == MARK_EMPTY && e != e1 && e != e2 {
+                    ibuf[state_off + e.to_u64()] = force
+                    progress += 1
+                    if stop_first {
+                        ibuf[META_LASTEDGE] = e
+                        ibuf[META_LASTFACE] = f
+                        ibuf[META_LASTVERT] = v
+                        return 1
+                    }
+                }
+                k += 1
+            }
+            return progress
+        }
+    }
+    0
+}
+
+fn loop_rule(mut ibuf: [i32], state_off: u64, stop_first: bool) -> i32 {
+    let V: i32 = ibuf[H_V_COUNT]
+    let E: i32 = ibuf[H_E_COUNT]
+    let v: i32 = 0
+    while v < V {
+        ibuf[SOL_VCOMP + v.to_u64()] = 0
+        ibuf[SOL_VOTHER + v.to_u64()] = -1
+        v += 1
+    }
+    let components: i32 = 0
+    let closed: i32 = 0
+    let v: i32 = 0
+    while v < V {
+        if ibuf[SOL_VCOMP + v.to_u64()] != 0 {
+            v += 1
+            continue
+        }
+        let deg: i32 = inc_count(ibuf, state_off, v, MARK_LINE)
+        if deg == 0 {
+            v += 1
+            continue
+        }
+        components += 1
+        let head: i32 = 0
+        let tail: i32 = 0
+        let e0: i32 = -1
+        let e1: i32 = -1
+        let end_count: i32 = 0
+        ibuf[SOL_VCOMP + v.to_u64()] = components
+        ibuf[SOL_QUEUE + tail.to_u64()] = v
+        tail += 1
+        while head < tail {
+            let cur: i32 = ibuf[SOL_QUEUE + head.to_u64()]
+            head += 1
+            let d: i32 = 0
+            let s: u64 = inc_start(ibuf, cur)
+            let en: u64 = inc_end(ibuf, cur)
+            let q: u64 = s
+            while q < en {
+                let e: i32 = ibuf[OFF_V_INC_EDGES + q]
+                if ibuf[state_off + e.to_u64()] == MARK_LINE {
+                    d += 1
+                    let nxt: i32 = other_v(ibuf, e, cur)
+                    if ibuf[SOL_VCOMP + nxt.to_u64()] == 0 {
+                        ibuf[SOL_VCOMP + nxt.to_u64()] = components
+                        ibuf[SOL_QUEUE + tail.to_u64()] = nxt
+                        tail += 1
+                    }
+                }
+                q += 1
+            }
+            if d > 2 {
+                return -1
+            }
+            if d == 1 {
+                if end_count == 0 {
+                    e0 = cur
+                } else if end_count == 1 {
+                    e1 = cur
+                }
+                end_count += 1
+            }
+        }
+        if end_count == 0 {
+            closed += 1
+        } else if end_count == 2 {
+            ibuf[SOL_VOTHER + e0.to_u64()] = e1
+            ibuf[SOL_VOTHER + e1.to_u64()] = e0
+        }
+        v += 1
+    }
+    if closed > 0 {
+        if closed > 1 || components > 1 {
+            return -1
+        }
+        if !dot_solved(mut ibuf, state_off) {
+            return -1
+        }
+        let progress: i32 = 0
+        let e: i32 = 0
+        while e < E {
+            if ibuf[state_off + e.to_u64()] == MARK_EMPTY {
+                ibuf[state_off + e.to_u64()] = MARK_CROSS
+                progress += 1
+                if stop_first {
+                    ibuf[META_LASTEDGE] = e
+                    ibuf[META_LASTFACE] = -1
+                    ibuf[META_LASTVERT] = ibuf[OFF_E_A + e.to_u64()]
+                    return 1
+                }
+            }
+            e += 1
+        }
+        return progress
+    }
+    let progress: i32 = 0
+    let e: i32 = 0
+    while e < E {
+        if ibuf[state_off + e.to_u64()] != MARK_EMPTY {
+            e += 1
+            continue
+        }
+        let u: i32 = ibuf[OFF_E_A + e.to_u64()]
+        let w: i32 = ibuf[OFF_E_B + e.to_u64()]
+        if ibuf[SOL_VOTHER + u.to_u64()] != w {
+            e += 1
+            continue
+        }
+        let can_win: bool = false
+        if components == 1 {
+            ibuf[state_off + e.to_u64()] = MARK_LINE
+            can_win = dot_solved(mut ibuf, state_off)
+            ibuf[state_off + e.to_u64()] = MARK_EMPTY
+        }
+        if !can_win {
+            ibuf[state_off + e.to_u64()] = MARK_CROSS
+            progress += 1
+            if stop_first {
+                ibuf[META_LASTEDGE] = e
+                ibuf[META_LASTFACE] = -1
+                ibuf[META_LASTVERT] = u
+                return 1
+            }
+        }
+        e += 1
+    }
+    progress
+}
+
+fn vertex_pair_rule(mut ibuf: [i32], state_off: u64, stop_first: bool) -> i32 {
+    let V: i32 = ibuf[H_V_COUNT]
+    let progress: i32 = 0
+    let v: i32 = 0
+    while v < V {
+        let lines: i32 = 0
+        let free: i32 = 0
+        let e1: i32 = -1
+        let e2: i32 = -1
+        let s: u64 = inc_start(ibuf, v)
+        let en: u64 = inc_end(ibuf, v)
+        let q: u64 = s
+        while q < en {
+            let e: i32 = ibuf[OFF_V_INC_EDGES + q]
+            let st: i32 = ibuf[state_off + e.to_u64()]
+            if st == MARK_LINE {
+                lines += 1
+            } else if st == MARK_EMPTY {
+                if free == 0 {
+                    e1 = e
+                } else if free == 1 {
+                    e2 = e
+                }
+                free += 1
+            }
+            q += 1
+        }
+        if free == 2 && lines <= 1 {
+            let star: bool = ibuf[OFF_V_STARS + v.to_u64()] != 0
+            if !(lines == 0 && star) {
+                let same: bool = lines == 0
+                let shared: i32 = shared_face(ibuf, e1, e2)
+                if shared >= 0 {
+                    let r: i32 = apply_pair(mut ibuf, state_off, shared, e1, e2, same, v, stop_first)
+                    if r < 0 {
+                        return -1
+                    }
+                    if r > 0 {
+                        progress += r
+                        if stop_first {
+                            return 1
+                        }
+                    }
+                }
+            }
+        }
+        v += 1
+    }
+    progress
+}
+
+fn parity_rule(mut ibuf: [i32], state_off: u64, stop_first: bool) -> i32 {
+    let E: i32 = ibuf[H_E_COUNT]
+    let F: i32 = ibuf[H_F_COUNT]
+    let V: i32 = ibuf[H_V_COUNT]
+    let regions: i32 = ibuf[META_REGIONS]
+    let i: i32 = 0
+    while i < regions {
+        ibuf[SOL_PARENT + i.to_u64()] = i
+        ibuf[SOL_DIFF + i.to_u64()] = 0
+        i += 1
+    }
+    let e: i32 = 0
+    while e < E {
+        let st: i32 = ibuf[state_off + e.to_u64()]
+        if st != MARK_EMPTY {
+            let rel: i32 = if st == MARK_LINE { 1 } else { 0 }
+            if !p_union(mut ibuf, ibuf[OFF_E_F0 + e.to_u64()],
+                        ibuf[SOL_F1 + e.to_u64()], rel) {
+                return -1
+            }
+        }
+        e += 1
+    }
+    let v: i32 = 0
+    while v < V {
+        let lines: i32 = 0
+        let free: i32 = 0
+        let e1: i32 = -1
+        let e2: i32 = -1
+        let s: u64 = inc_start(ibuf, v)
+        let en: u64 = inc_end(ibuf, v)
+        let q: u64 = s
+        while q < en {
+            let id: i32 = ibuf[OFF_V_INC_EDGES + q]
+            let st: i32 = ibuf[state_off + id.to_u64()]
+            if st == MARK_LINE {
+                lines += 1
+            } else if st == MARK_EMPTY {
+                if free == 0 {
+                    e1 = id
+                } else if free == 1 {
+                    e2 = id
+                }
+                free += 1
+            }
+            q += 1
+        }
+        let star: bool = ibuf[OFF_V_STARS + v.to_u64()] != 0
+        if !(free != 2 || lines > 1 || lines == 0 && star) {
+            let shared: i32 = shared_face(ibuf, e1, e2)
+            if shared >= 0 {
+                let o1: i32 = if ibuf[OFF_E_F0 + e1.to_u64()] == shared {
+                    ibuf[SOL_F1 + e1.to_u64()]
+                } else {
+                    ibuf[OFF_E_F0 + e1.to_u64()]
+                }
+                let o2: i32 = if ibuf[OFF_E_F0 + e2.to_u64()] == shared {
+                    ibuf[SOL_F1 + e2.to_u64()]
+                } else {
+                    ibuf[OFF_E_F0 + e2.to_u64()]
+                }
+                let rel: i32 = if lines == 0 { 0 } else { 1 }
+                if !p_union(mut ibuf, o1, o2, rel) {
+                    return -1
+                }
+            }
+        }
+        v += 1
+    }
+    let f: i32 = 0
+    while f < F {
+        let clue: i32 = ibuf[OFF_F_CLUE + f.to_u64()]
+        if clue != CLUE_BLANK {
+            let lines: i32 = 0
+            let free: i32 = 0
+            let e1: i32 = -1
+            let e2: i32 = -1
+            let off: i32 = ibuf[OFF_F_OFF + f.to_u64()]
+            let len: i32 = face_len(ibuf, f)
+            let k: i32 = 0
+            while k < len {
+                let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+                let st: i32 = ibuf[state_off + e.to_u64()]
+                if st == MARK_LINE {
+                    lines += 1
+                } else if st == MARK_EMPTY {
+                    if free == 0 {
+                        e1 = e
+                    } else if free == 1 {
+                        e2 = e
+                    }
+                    free += 1
+                }
+                k += 1
+            }
+            if free == 2 {
+                let o1: i32 = if ibuf[OFF_E_F0 + e1.to_u64()] == f {
+                    ibuf[SOL_F1 + e1.to_u64()]
+                } else {
+                    ibuf[OFF_E_F0 + e1.to_u64()]
+                }
+                let o2: i32 = if ibuf[OFF_E_F0 + e2.to_u64()] == f {
+                    ibuf[SOL_F1 + e2.to_u64()]
+                } else {
+                    ibuf[OFF_E_F0 + e2.to_u64()]
+                }
+                let can0: bool = board_allows(clue, lines, lines)
+                let can1: bool = board_allows(clue, lines + 1, lines + 1)
+                let can2: bool = board_allows(clue, lines + 2, lines + 2)
+                if !can0 && !can1 && !can2 {
+                    return -1
+                }
+                if can1 && !can0 && !can2 {
+                    if !p_union(mut ibuf, o1, o2, 1) {
+                        return -1
+                    }
+                } else if !can1 && (can0 || can2) {
+                    if !p_union(mut ibuf, o1, o2, 0) {
+                        return -1
+                    }
+                }
+            }
+        }
+        f += 1
+    }
+    let progress: i32 = 0
+    let e: i32 = 0
+    while e < E {
+        if ibuf[state_off + e.to_u64()] == MARK_EMPTY {
+            let ra: i32 = p_find(mut ibuf, ibuf[OFF_E_F0 + e.to_u64()])
+            let rb: i32 = p_find(mut ibuf, ibuf[SOL_F1 + e.to_u64()])
+            if ra == rb {
+                let force: i32 = if (ibuf[SOL_DIFF + ibuf[OFF_E_F0 + e.to_u64()].to_u64()] ^
+                    ibuf[SOL_DIFF + ibuf[SOL_F1 + e.to_u64()].to_u64()]) == 1 {
+                    MARK_LINE
+                } else {
+                    MARK_CROSS
+                }
+                ibuf[state_off + e.to_u64()] = force
+                progress += 1
+                if stop_first {
+                    ibuf[META_LASTEDGE] = e
+                    ibuf[META_LASTFACE] = if ibuf[OFF_E_F0 + e.to_u64()] < F {
+                        ibuf[OFF_E_F0 + e.to_u64()]
+                    } else {
+                        -1
+                    }
+                    ibuf[META_LASTVERT] = ibuf[OFF_E_A + e.to_u64()]
+                    return 1
+                }
+            }
+        }
+        e += 1
+    }
+    if progress > 0 {
+        return progress
+    }
+    let f: i32 = 0
+    while f < F {
+        if ibuf[OFF_F_CLUE + f.to_u64()] != CLUE_BLANK {
+            let off: i32 = ibuf[OFF_F_OFF + f.to_u64()]
+            let len: i32 = face_len(ibuf, f)
+            let free: i32 = 0
+            let k: i32 = 0
+            while k < len {
+                let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+                if ibuf[state_off + e.to_u64()] == MARK_EMPTY {
+                    free += 1
+                }
+                k += 1
+            }
+            if free >= 2 {
+                let i: i32 = 0
+                while i < len {
+                    let e1: i32 = ibuf[OFF_F_EDGES + (off + i).to_u64()]
+                    if ibuf[state_off + e1.to_u64()] == MARK_EMPTY {
+                        let o1: i32 = if ibuf[OFF_E_F0 + e1.to_u64()] == f {
+                            ibuf[SOL_F1 + e1.to_u64()]
+                        } else {
+                            ibuf[OFF_E_F0 + e1.to_u64()]
+                        }
+                        let r1: i32 = p_find(mut ibuf, o1)
+                        let j: i32 = i + 1
+                        while j < len {
+                            let e2: i32 = ibuf[OFF_F_EDGES + (off + j).to_u64()]
+                            if ibuf[state_off + e2.to_u64()] == MARK_EMPTY {
+                                let o2: i32 = if ibuf[OFF_E_F0 + e2.to_u64()] == f {
+                                    ibuf[SOL_F1 + e2.to_u64()]
+                                } else {
+                                    ibuf[OFF_E_F0 + e2.to_u64()]
+                                }
+                                if p_find(mut ibuf, o2) == r1 {
+                                    let same: bool = (ibuf[SOL_DIFF + o1.to_u64()] ^
+                                        ibuf[SOL_DIFF + o2.to_u64()]) == 0
+                                    let r: i32 = apply_pair(mut ibuf, state_off, f, e1, e2,
+                                        same, -1, stop_first)
+                                    if r < 0 {
+                                        return -1
+                                    }
+                                    if r > 0 {
+                                        progress += r
+                                        if stop_first {
+                                            return 1
+                                        }
+                                    }
+                                }
+                            }
+                            j += 1
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        f += 1
+    }
+    progress
+}
+
+fn tier2(mut ibuf: [i32], state_off: u64, stop_first: bool) -> i32 {
+    let r: i32 = loop_rule(mut ibuf, state_off, stop_first)
+    if r != 0 {
+        return r
+    }
+    let rp: i32 = vertex_pair_rule(mut ibuf, state_off, stop_first)
+    if rp != 0 {
+        return rp
+    }
+    parity_rule(mut ibuf, state_off, stop_first)
+}
+
+fn tier3_step(mut ibuf: [i32], state_off: u64, budget: i32) -> i32 {
+    if budget <= 0 {
+        return 0
+    }
+    let E: i32 = ibuf[H_E_COUNT]
+    let F: i32 = ibuf[H_F_COUNT]
+    let e: i32 = 0
+    while e < E {
+        ibuf[SOL_DEG + e.to_u64()] = 0
+        ibuf[SOL_SCORE + e.to_u64()] = 0
+        e += 1
+    }
+    let e: i32 = 0
+    while e < E {
+        if ibuf[state_off + e.to_u64()] == MARK_LINE {
+            let u: i32 = ibuf[OFF_E_A + e.to_u64()]
+            let w: i32 = ibuf[OFF_E_B + e.to_u64()]
+            ibuf[SOL_DEG + u.to_u64()] = ibuf[SOL_DEG + u.to_u64()] + 1
+            ibuf[SOL_DEG + w.to_u64()] = ibuf[SOL_DEG + w.to_u64()] + 1
+        }
+        e += 1
+    }
+    let count: i32 = 0
+    let e: i32 = 0
+    while e < E {
+        if ibuf[state_off + e.to_u64()] == MARK_EMPTY {
+            let u: i32 = ibuf[OFF_E_A + e.to_u64()]
+            let w: i32 = ibuf[OFF_E_B + e.to_u64()]
+            let s: i32 = 0
+            if ibuf[SOL_DEG + u.to_u64()] == 1 {
+                s += 6
+            }
+            if ibuf[SOL_DEG + w.to_u64()] == 1 {
+                s += 6
+            }
+            if ibuf[OFF_V_STARS + u.to_u64()] != 0 || ibuf[OFF_V_STARS + w.to_u64()] != 0 {
+                s += 5
+            }
+            let fa: i32 = ibuf[OFF_E_F0 + e.to_u64()]
+            let fb: i32 = ibuf[SOL_F1 + e.to_u64()]
+            if fa < F && ibuf[OFF_F_CLUE + fa.to_u64()] != CLUE_BLANK {
+                s += 4
+                if ibuf[OFF_F_CLUE + fa.to_u64()] >= face_len(ibuf, fa) - 1 {
+                    s += 4
+                }
+            }
+            if fb < F && ibuf[OFF_F_CLUE + fb.to_u64()] != CLUE_BLANK {
+                s += 4
+                if ibuf[OFF_F_CLUE + fb.to_u64()] >= face_len(ibuf, fb) - 1 {
+                    s += 4
+                }
+            }
+            if s > 0 {
+                ibuf[SOL_SCORE + e.to_u64()] = s
+                count += 1
+            }
+        }
+        e += 1
+    }
+    if count == 0 {
+        return 0
+    }
+    let limit: i32 = mini(budget, count)
+    let picked: i32 = 0
+    let threshold: i32 = 28
+    while threshold >= 1 && picked < limit {
+        let e: i32 = 0
+        while e < E && picked < limit {
+            if ibuf[SOL_SCORE + e.to_u64()] == threshold {
+                ibuf[SOL_PICKS + picked.to_u64()] = e
+                picked += 1
+            }
+            e += 1
+        }
+        threshold -= 1
+    }
+    let used: i32 = 0
+    let i: i32 = 0
+    while i < picked {
+        let e: i32 = ibuf[SOL_PICKS + i.to_u64()]
+        if ibuf[state_off + e.to_u64()] == MARK_EMPTY {
+            used += 1
+            let k: i32 = 0
+            while k < E {
+                ibuf[SOL_BRANCH_A + k.to_u64()] = ibuf[state_off + k.to_u64()]
+                k += 1
+            }
+            ibuf[SOL_BRANCH_A + e.to_u64()] = MARK_LINE
+            if !solver_solve(mut ibuf, SOL_BRANCH_A, 2, 0) {
+                ibuf[state_off + e.to_u64()] = MARK_CROSS
+                return used
+            }
+            let k: i32 = 0
+            while k < E {
+                ibuf[SOL_BRANCH_B + k.to_u64()] = ibuf[state_off + k.to_u64()]
+                k += 1
+            }
+            ibuf[SOL_BRANCH_B + e.to_u64()] = MARK_CROSS
+            if !solver_solve(mut ibuf, SOL_BRANCH_B, 2, 0) {
+                ibuf[state_off + e.to_u64()] = MARK_LINE
+                return used
+            }
+            let shared: i32 = 0
+            let k: i32 = 0
+            while k < E {
+                if ibuf[state_off + k.to_u64()] == MARK_EMPTY &&
+                    ibuf[SOL_BRANCH_A + k.to_u64()] != MARK_EMPTY &&
+                    ibuf[SOL_BRANCH_A + k.to_u64()] == ibuf[SOL_BRANCH_B + k.to_u64()] {
+                    ibuf[state_off + k.to_u64()] = ibuf[SOL_BRANCH_A + k.to_u64()]
+                    shared += 1
+                }
+                k += 1
+            }
+            if shared > 0 {
+                return used
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+fn solver_solve(mut ibuf: [i32], state_off: u64, max_tier: i32, probe_cap: i32) -> bool {
+    let probes_used: i32 = 0
+    while true {
+        let r1: i32 = tier1(mut ibuf, state_off, false)
+        if r1 < 0 {
+            return false
+        }
+        if r1 > 0 {
+            continue
+        }
+        if max_tier < 2 {
+            return true
+        }
+        let r2: i32 = tier2(mut ibuf, state_off, false)
+        if r2 < 0 {
+            return false
+        }
+        if r2 > 0 {
+            continue
+        }
+        if max_tier < 3 || probes_used >= probe_cap {
+            return true
+        }
+        let r3: i32 = tier3_step(mut ibuf, state_off, probe_cap - probes_used)
+        if r3 < 0 {
+            return false
+        }
+        if r3 == 0 {
+            return true
+        }
+        probes_used += maxi(1, r3)
+    }
+    true
+}
+
+fn solver_solvable(mut ibuf: [i32], max_tier: i32, probe_cap: i32) -> bool {
+    let E: i32 = ibuf[H_E_COUNT]
+    let e: i32 = 0
+    while e < E {
+        ibuf[SOL_STATE + e.to_u64()] = ibuf[OFF_E_START + e.to_u64()]
+        e += 1
+    }
+    solver_solve(mut ibuf, SOL_STATE, max_tier, probe_cap) && dot_solved(mut ibuf, SOL_STATE)
+}
+
+// ── Search ──────────────────────────────────────────────────────────────────
+fn search_pick(ibuf: [i32], state_off: u64) -> i32 {
+    let V: i32 = ibuf[H_V_COUNT]
+    let F: i32 = ibuf[H_F_COUNT]
+    let best: i32 = 2147483647
+    let pick: i32 = -1
+    let total: i32 = V + F
+    let i: i32 = 0
+    while i < total {
+        let f: i32 = i - V
+        let consider: bool = if f >= 0 {
+            ibuf[OFF_F_CLUE + f.to_u64()] != CLUE_BLANK
+        } else {
+            true
+        }
+        if consider {
+            let lines: i32 = 0
+            let free: i32 = 0
+            let edge: i32 = -1
+            if f < 0 {
+                let s: u64 = inc_start(ibuf, i)
+                let en: u64 = inc_end(ibuf, i)
+                let q: u64 = s
+                while q < en {
+                    let e: i32 = ibuf[OFF_V_INC_EDGES + q]
+                    if ibuf[state_off + e.to_u64()] == MARK_LINE {
+                        lines += 1
+                    }
+                    if ibuf[state_off + e.to_u64()] == MARK_EMPTY {
+                        free += 1
+                        edge = e
+                    }
+                    q += 1
+                }
+            } else {
+                let off: i32 = ibuf[OFF_F_OFF + f.to_u64()]
+                let len: i32 = face_len(ibuf, f)
+                let k: i32 = 0
+                while k < len {
+                    let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+                    if ibuf[state_off + e.to_u64()] == MARK_LINE {
+                        lines += 1
+                    }
+                    if ibuf[state_off + e.to_u64()] == MARK_EMPTY {
+                        free += 1
+                        edge = e
+                    }
+                    k += 1
+                }
+            }
+            if free > 0 {
+                let cost: i32 = free * 3 + (if f < 0 && lines == 1 { 0 } else { 2 })
+                if cost < best {
+                    best = cost
+                    pick = edge
+                }
+            }
+        }
+        i += 1
+    }
+    if pick < 0 {
+        let E: i32 = ibuf[H_E_COUNT]
+        let e: i32 = 0
+        while e < E {
+            if ibuf[state_off + e.to_u64()] == MARK_EMPTY {
+                return e
+            }
+            e += 1
+        }
+    }
+    pick
+}
+
+fn search_solutions(mut ibuf: [i32], state_off: u64, depth: i32) -> i32 {
+    let left: i32 = ibuf[META_LEFT] - 1
+    ibuf[META_LEFT] = left
+    if left < 0 {
+        return 2
+    }
+    if !solver_solve(mut ibuf, state_off, 2, 0) {
+        return 0
+    }
+    let pick: i32 = search_pick(ibuf, state_off)
+    if pick < 0 {
+        if dot_solved(mut ibuf, state_off) {
+            return 1
+        }
+        return 0
+    }
+    let alt: u64 = SEARCH_ARENA + (depth.to_u64() * SEARCH_STRIDE)
+    let E: i32 = ibuf[H_E_COUNT]
+    let e: i32 = 0
+    while e < E {
+        ibuf[alt + e.to_u64()] = ibuf[state_off + e.to_u64()]
+        e += 1
+    }
+    ibuf[alt + pick.to_u64()] = MARK_CROSS
+    ibuf[state_off + pick.to_u64()] = MARK_LINE
+    let count: i32 = search_solutions(mut ibuf, state_off, depth + 1)
+    if count >= 2 {
+        return 2
+    }
+    mini(2, count + search_solutions(mut ibuf, alt, depth + 1))
+}
+
+fn unique_solution(mut ibuf: [i32], budget: i32) -> bool {
+    let E: i32 = ibuf[H_E_COUNT]
+    let e: i32 = 0
+    while e < E {
+        ibuf[SOL_STATE + e.to_u64()] = ibuf[OFF_E_START + e.to_u64()]
+        e += 1
+    }
+    solver_init(mut ibuf)
+    ibuf[META_LEFT] = budget
+    let r: i32 = search_solutions(mut ibuf, SOL_STATE, 0)
+    r == 1 && ibuf[META_LEFT] >= 0
+}
+
+// ── Clue pruning ────────────────────────────────────────────────────────────
+fn probe_budget(faces: i32, final_check: bool) -> i32 {
+    if final_check {
+        if faces > 600 {
+            return 100
+        } else if faces > 200 {
+            return 140
+        } else {
+            return 220
+        }
+    }
+    if faces > 600 {
+        return 28
+    } else if faces > 260 {
+        return 42
+    } else if faces > 110 {
+        return 64
+    } else {
+        return 110
+    }
+}
+
+fn prune_range(mut ibuf: [i32], list_off: u64, start: i32, len: i32, saved_off: u64,
+               tier: i32, probe_cap: i32, min_batch: i32,
+               checks_off: u64, max_checks: i32) -> i32 {
+    if len <= 0 || ibuf[checks_off] >= max_checks {
+        return 0
+    }
+    let non_blank: i32 = 0
+    let i: i32 = 0
+    while i < len {
+        let f: i32 = ibuf[list_off + (start + i).to_u64()]
+        ibuf[saved_off + (start + i).to_u64()] = ibuf[OFF_F_CLUE + f.to_u64()]
+        if ibuf[OFF_F_CLUE + f.to_u64()] != CLUE_BLANK {
+            ibuf[OFF_F_CLUE + f.to_u64()] = CLUE_BLANK
+            non_blank += 1
+        }
+        i += 1
+    }
+    if non_blank == 0 {
+        return 0
+    }
+    ibuf[checks_off] = ibuf[checks_off] + 1
+    if solver_solvable(mut ibuf, tier, probe_cap) {
+        return non_blank
+    }
+    let i: i32 = 0
+    while i < len {
+        let f: i32 = ibuf[list_off + (start + i).to_u64()]
+        ibuf[OFF_F_CLUE + f.to_u64()] = ibuf[saved_off + (start + i).to_u64()]
+        i += 1
+    }
+    if len <= min_batch || ibuf[checks_off] >= max_checks {
+        return 0
+    }
+    let half: i32 = len / 2
+    let left: i32 = prune_range(mut ibuf, list_off, start, half, saved_off, tier,
+                               probe_cap, min_batch, checks_off, max_checks)
+    let right: i32 = prune_range(mut ibuf, list_off, start + half, len - half, saved_off,
+                                tier, probe_cap, min_batch, checks_off, max_checks)
+    left + right
+}
+
+fn prioritize_removal(mut ibuf: [i32], difficulty: i32) {
+    let F: i32 = ibuf[H_F_COUNT]
+    let i: i32 = 0
+    while i < F {
+        ibuf[GEN_REM + i.to_u64()] = ibuf[GEN_ORDER + i.to_u64()]
+        i += 1
+    }
+    shuffle_range(mut ibuf, GEN_REM, F)
+    if difficulty == 0 {
+        let i: i32 = 0
+        while i < F {
+            ibuf[GEN_CAND + i.to_u64()] = ibuf[GEN_REM + i.to_u64()]
+            i += 1
+        }
+        return
+    }
+    let k: i32 = 0
+    let i: i32 = 0
+    while i < F {
+        let f: i32 = ibuf[GEN_REM + i.to_u64()]
+        if ibuf[OFF_F_CLUE + f.to_u64()] == 0 {
+            ibuf[GEN_CAND + k.to_u64()] = f
+            k += 1
+        }
+        i += 1
+    }
+    let i: i32 = 0
+    while i < F {
+        let f: i32 = ibuf[GEN_REM + i.to_u64()]
+        if ibuf[OFF_F_CLUE + f.to_u64()] != 0 {
+            ibuf[GEN_CAND + k.to_u64()] = f
+            k += 1
+        }
+        i += 1
+    }
+}
+
+fn deductive(mut ibuf: [i32], difficulty: i32) -> bool {
+    let F: i32 = ibuf[H_F_COUNT]
+    let E: i32 = ibuf[H_E_COUNT]
+    let rule: i32 = ibuf[H_RULE]
+    let tier: i32 = difficulty + 1
+    solver_init(mut ibuf)
+    let n: i32 = F
+    let parity_placed: i32 = 0
+    if rule == 2 {
+        shuffle_range(mut ibuf, GEN_ORDER, F)
+        let target: i32 = maxi(2, n / 5)
+        let i: i32 = 0
+        while i < n && parity_placed < target {
+            let f: i32 = ibuf[GEN_ORDER + i.to_u64()]
+            if ibuf[OFF_F_CLUE + f.to_u64()] == 0 && difficulty > 0 {
+                i += 1
+                continue
+            }
+            let c: i32 = ibuf[OFF_F_CLUE + f.to_u64()]
+            ibuf[OFF_F_CLUE + f.to_u64()] = if c % 2 == 0 { CLUE_EVEN } else { CLUE_ODD }
+            parity_placed += 1
+            i += 1
+        }
+        if parity_placed == 0 {
+            let f: i32 = ibuf[GEN_ORDER]
+            let c: i32 = ibuf[OFF_F_CLUE + f.to_u64()]
+            ibuf[OFF_F_CLUE + f.to_u64()] = if c % 2 == 0 { CLUE_EVEN } else { CLUE_ODD }
+            parity_placed = 1
+        }
+    }
+    let i: i32 = 0
+    while i < E {
+        ibuf[GEN_EDGES + i.to_u64()] = i
+        i += 1
+    }
+    shuffle_range(mut ibuf, GEN_EDGES, E)
+    let i: i32 = 0
+    while i < E {
+        ibuf[SOL_STATE + i.to_u64()] = ibuf[OFF_E_START + i.to_u64()]
+        i += 1
+    }
+    let cursor: i32 = 0
+    while true {
+        let cap: i32 = if tier == 3 { probe_budget(n, true) } else { 0 }
+        solver_solve(mut ibuf, SOL_STATE, tier, cap)
+        if dot_solved(mut ibuf, SOL_STATE) {
+            break
+        }
+        while cursor < E &&
+            (ibuf[SOL_STATE + ibuf[GEN_EDGES + cursor.to_u64()].to_u64()] != MARK_EMPTY ||
+             ibuf[OFF_E_SOLUTION + ibuf[GEN_EDGES + cursor.to_u64()].to_u64()] != MARK_LINE) {
+            cursor += 1
+        }
+        if cursor == E {
+            return false
+        }
+        let edge: i32 = ibuf[GEN_EDGES + cursor.to_u64()]
+        cursor += 1
+        ibuf[OFF_E_START + edge.to_u64()] = MARK_LINE
+        ibuf[SOL_STATE + edge.to_u64()] = MARK_LINE
+    }
+    if dot_solved(mut ibuf, OFF_E_START) {
+        return false
+    }
+    prioritize_removal(mut ibuf, difficulty)
+    let keep_target: i32 = if difficulty == 0 {
+        (n.to_f64() * 0.64).ceil().to_i32()
+    } else if difficulty == 1 {
+        (n.to_f64() * 0.44).ceil().to_i32()
+    } else {
+        (n.to_f64() * 0.32).ceil().to_i32()
+    }
+    let min_clues: i32 = maxi(4, keep_target)
+    let current: i32 = n
+    let fast_tier: i32 = mini(tier, 2)
+    let fast_min_batch: i32 = if n > 600 {
+        10
+    } else if n > 260 {
+        4
+    } else if n > 110 {
+        2
+    } else {
+        1
+    }
+    let fast_start_batch: i32 = if n > 600 {
+        64
+    } else if n > 260 {
+        28
+    } else if n > 110 {
+        12
+    } else if n > 54 {
+        4
+    } else {
+        1
+    }
+    let fast_max_checks: i32 = if n > 600 {
+        96
+    } else if n > 260 {
+        110
+    } else if n > 110 {
+        130
+    } else {
+        220
+    }
+    ibuf[GEN_CHECKS] = 0
+    let pos: i32 = 0
+    while pos < n && current > min_clues && ibuf[GEN_CHECKS] < fast_max_checks {
+        let len: i32 = mini(fast_start_batch, n - pos)
+        let len2: i32 = if current - len < min_clues { maxi(1, current - min_clues) } else { len }
+        let dropped: i32 = prune_range(mut ibuf, GEN_CAND, pos, len2, GEN_SAVED,
+            fast_tier, 0, fast_min_batch, GEN_CHECKS, fast_max_checks)
+        current -= dropped
+        pos += len2
+    }
+    if tier == 3 && current > min_clues {
+        let rk: i32 = 0
+        let i: i32 = 0
+        while i < n {
+            let f: i32 = ibuf[GEN_CAND + i.to_u64()]
+            if ibuf[OFF_F_CLUE + f.to_u64()] != CLUE_BLANK {
+                ibuf[GEN_REM + rk.to_u64()] = f
+                rk += 1
+            }
+            i += 1
+        }
+        ibuf[GEN_RK] = rk
+        let exp_min_batch: i32 = if n > 600 {
+            12
+        } else if n > 260 {
+            5
+        } else if n > 110 {
+            2
+        } else {
+            1
+        }
+        let exp_start_batch: i32 = if n > 600 {
+            40
+        } else if n > 260 {
+            20
+        } else if n > 110 {
+            6
+        } else {
+            2
+        }
+        let exp_max_checks: i32 = if n > 600 {
+            12
+        } else if n > 260 {
+            16
+        } else if n > 110 {
+            28
+        } else {
+            64
+        }
+        let exp_probe: i32 = probe_budget(n, false)
+        ibuf[GEN_CHECKS] = 0
+        let epos: i32 = 0
+        while epos < rk && current > min_clues && ibuf[GEN_CHECKS] < exp_max_checks {
+            let len: i32 = mini(exp_start_batch, rk - epos)
+            let len2: i32 = if current - len < min_clues { maxi(1, current - min_clues) } else { len }
+            let dropped: i32 = prune_range(mut ibuf, GEN_REM, epos, len2, GEN_SAVED,
+                3, exp_probe, exp_min_batch, GEN_CHECKS, exp_max_checks)
+            current -= dropped
+            epos += len2
+        }
+    }
+    if rule == 2 {
+        let kept: i32 = 0
+        let f: i32 = 0
+        while f < F {
+            let c: i32 = ibuf[OFF_F_CLUE + f.to_u64()]
+            if c == CLUE_EVEN || c == CLUE_ODD {
+                kept += 1
+            }
+            f += 1
+        }
+        if kept == 0 {
+            let oi: i32 = 0
+            while oi < F {
+                let f: i32 = ibuf[GEN_ORDER + oi.to_u64()]
+                if ibuf[OFF_F_CLUE + f.to_u64()] >= 0 {
+                    let orig: i32 = ibuf[OFF_F_CLUE + f.to_u64()]
+                    ibuf[OFF_F_CLUE + f.to_u64()] = if orig % 2 == 0 { CLUE_EVEN } else { CLUE_ODD }
+                    if solver_solvable(mut ibuf, tier, probe_budget(n, false)) {
+                        kept += 1
+                        oi = F
+                    } else {
+                        ibuf[OFF_F_CLUE + f.to_u64()] = orig
+                        oi += 1
+                    }
+                } else {
+                    oi += 1
+                }
+            }
+            if kept == 0 {
+                return false
+            }
+        }
+    }
+    !dot_solved(mut ibuf, OFF_E_START) &&
+        solver_solvable(mut ibuf, tier, probe_budget(n, true))
+}
+
+// ── Puzzle generation ───────────────────────────────────────────────────────
+fn finish_generation(mut ibuf: [i32]) -> i32 {
+    let E: i32 = ibuf[H_E_COUNT]
+    let count: i32 = 0
+    let e: i32 = 0
+    while e < E {
+        if ibuf[OFF_E_SOLUTION + e.to_u64()] == MARK_LINE {
+            count += 1
+        }
+        e += 1
+    }
+    ibuf[H_SOL_EDGE_COUNT] = count
+    let len: i32 = board_loop_to(mut ibuf, OFF_E_SOLUTION, OFF_SOL_ROUTE)
+    ibuf[H_SOL_ROUTE_LEN] = len
+    0
+}
+
+pub fn generate_puzzle(mut ibuf: [i32], mut fbuf: [f32], pattern: i32, variant: i32,
+                       size: i32, rule: i32, difficulty: i32, seed: i64,
+                       original: bool) -> i32 {
+    ibuf[H_PATTERN] = pattern
+    ibuf[H_VARIANT] = variant
+    ibuf[H_SIZE] = size
+    ibuf[H_RULE] = rule
+    ibuf[H_DIFFICULTY] = difficulty
+    ibuf[H_SEED_LO] = seed_lo(seed)
+    ibuf[H_SEED_HI] = seed_hi(seed)
+    ibuf[H_ORIGINAL] = if original { 1 } else { 0 }
+    build_board_mesh(mut ibuf, mut fbuf, pattern, variant, size, rule, seed, original)
+
+    let F: i32 = ibuf[H_F_COUNT]
+    let E: i32 = ibuf[H_E_COUNT]
+    let V: i32 = ibuf[H_V_COUNT]
+    let large: bool = size >= 2 || !original && F > 54
+    rng_seed(mut ibuf, seed)
+    let i: i32 = 0
+    while i < F {
+        ibuf[GEN_ORDER + i.to_u64()] = i
+        i += 1
+    }
+    let attempt: i32 = 0
+    while true {
+        let v: i32 = 0
+        while v < V {
+            ibuf[OFF_V_STARS + v.to_u64()] = 0
+            v += 1
+        }
+        let e: i32 = 0
+        while e < E {
+            ibuf[OFF_E_SOLUTION + e.to_u64()] = 0
+            ibuf[OFF_E_START + e.to_u64()] = 0
+            e += 1
+        }
+        let i: i32 = 0
+        while i < F {
+            ibuf[GEN_INSIDE + i.to_u64()] = 0
+            i += 1
+        }
+        let target: i32 = maxi(3,
+            (F.to_f64() * (0.39 + rnd_double(mut ibuf) * 0.24)).to_i32())
+        if large {
+            grow_region(mut ibuf, F, V, pattern, variant)
+        } else {
+            let j: i32 = 0
+            while j < target {
+                shuffle_range(mut ibuf, GEN_ORDER, F)
+                let grew: bool = false
+                let oi: i32 = 0
+                while oi < F {
+                    let f: i32 = ibuf[GEN_ORDER + oi.to_u64()]
+                    if ibuf[GEN_INSIDE + f.to_u64()] != 0 {
+                        oi += 1
+                        continue
+                    }
+                    if j > 0 && face_count(ibuf, OFF_E_SOLUTION, f, MARK_LINE) == 0 {
+                        oi += 1
+                        continue
+                    }
+                    let off: i32 = ibuf[OFF_F_OFF + f.to_u64()]
+                    let len: i32 = face_len(ibuf, f)
+                    let k: i32 = 0
+                    while k < len {
+                        let id: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+                        ibuf[OFF_E_SOLUTION + id.to_u64()] =
+                            1 - ibuf[OFF_E_SOLUTION + id.to_u64()]
+                        k += 1
+                    }
+                    if loop_ok(mut ibuf, OFF_E_SOLUTION) {
+                        ibuf[GEN_INSIDE + f.to_u64()] = 1
+                        grew = true
+                        oi = F
+                    } else {
+                        let k: i32 = 0
+                        while k < len {
+                            let id: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+                            ibuf[OFF_E_SOLUTION + id.to_u64()] =
+                                1 - ibuf[OFF_E_SOLUTION + id.to_u64()]
+                            k += 1
+                        }
+                        oi += 1
+                    }
+                }
+                if !grew {
+                    j = target
+                } else {
+                    j += 1
+                }
+            }
+        }
+        let plen: i32 = board_loop_to(mut ibuf, OFF_E_SOLUTION, MAKE_PATH)
+        if !large && attempt < 10 && plen.to_f64() < V.to_f64() * 0.48 {
+            attempt += 1
+            continue
+        }
+        let f: i32 = 0
+        while f < F {
+            ibuf[OFF_F_CLUE + f.to_u64()] = face_count(ibuf, OFF_E_SOLUTION, f, MARK_LINE)
+            f += 1
+        }
+        if rule == 1 && plen > 1 {
+            let L: i32 = plen - 1
+            let offset: i32 = rnd_int(mut ibuf, L)
+            let stars_n: i32 = mini(L, maxi(2 + size, L / 12))
+            let k: i32 = 0
+            while k < stars_n {
+                let idx: i32 = (offset + (k * L) / stars_n) % L
+                let sv: i32 = ibuf[MAKE_PATH + idx.to_u64()]
+                ibuf[OFF_V_STARS + sv.to_u64()] = 1
+                k += 1
+            }
+        }
+        if original && !large && attempt < 8 {
+            if !unique_solution(mut ibuf, 650) {
+                attempt += 1
+                continue
+            }
+            shuffle_range(mut ibuf, GEN_ORDER, F)
+            let keep: i32 = if difficulty == 0 {
+                (F.to_f64() * 0.73).ceil().to_i32()
+            } else if difficulty == 1 {
+                (F.to_f64() * 0.54).ceil().to_i32()
+            } else {
+                (F.to_f64() * 0.35).ceil().to_i32()
+            }
+            let removed: i32 = 0
+            let parity: i32 = 0
+            let oi: i32 = 0
+            while oi < F {
+                let f: i32 = ibuf[GEN_ORDER + oi.to_u64()]
+                let orig: i32 = ibuf[OFF_F_CLUE + f.to_u64()]
+                let eclipse: bool = rule == 2 && parity < maxi(2, F / 5)
+                if !eclipse && removed >= F - keep {
+                    oi = F
+                    continue
+                }
+                ibuf[OFF_F_CLUE + f.to_u64()] = if eclipse {
+                    if orig % 2 == 0 { CLUE_EVEN } else { CLUE_ODD }
+                } else {
+                    CLUE_BLANK
+                }
+                if !unique_solution(mut ibuf, 450) {
+                    ibuf[OFF_F_CLUE + f.to_u64()] = orig
+                } else if eclipse {
+                    parity += 1
+                } else {
+                    removed += 1
+                }
+                oi += 1
+            }
+            if rule == 2 && parity == 0 {
+                attempt += 1
+                continue
+            }
+            return finish_generation(mut ibuf)
+        }
+        if deductive(mut ibuf, difficulty) {
+            return finish_generation(mut ibuf)
+        }
+        attempt += 1
+    }
+    0
+}
+
+// ── Guide.blocked subset + Generator.nudge ──────────────────────────────────
+fn guide_blocked(mut ibuf: [i32], marks_off: u64) {
+    let E: i32 = ibuf[H_E_COUNT]
+    let F: i32 = ibuf[H_F_COUNT]
+    let V: i32 = ibuf[H_V_COUNT]
+    let v: i32 = 0
+    while v < V {
+        ibuf[SOL_VOTHER + v.to_u64()] = inc_count(ibuf, marks_off, v, MARK_LINE)
+        ibuf[SOL_VCOMP + v.to_u64()] = 0
+        v += 1
+    }
+    let paths: i32 = 0
+    let v: i32 = 0
+    while v < V {
+        if ibuf[SOL_VOTHER + v.to_u64()] > 0 && ibuf[SOL_VCOMP + v.to_u64()] == 0 {
+            paths += 1
+            let head: i32 = 0
+            let tail: i32 = 0
+            ibuf[SOL_VCOMP + v.to_u64()] = paths
+            ibuf[SOL_QUEUE] = v
+            tail = 1
+            while head < tail {
+                let cur: i32 = ibuf[SOL_QUEUE + head.to_u64()]
+                head += 1
+                let s: u64 = inc_start(ibuf, cur)
+                let en: u64 = inc_end(ibuf, cur)
+                let q: u64 = s
+                while q < en {
+                    let e: i32 = ibuf[OFF_V_INC_EDGES + q]
+                    if ibuf[marks_off + e.to_u64()] == MARK_LINE {
+                        let nxt: i32 = other_v(ibuf, e, cur)
+                        if ibuf[SOL_VCOMP + nxt.to_u64()] == 0 {
+                            ibuf[SOL_VCOMP + nxt.to_u64()] = paths
+                            ibuf[SOL_QUEUE + tail.to_u64()] = nxt
+                            tail += 1
+                        }
+                    }
+                    q += 1
+                }
+            }
+        }
+        v += 1
+    }
+    let e: i32 = 0
+    while e < E {
+        ibuf[SOL_BRANCH_A + e.to_u64()] = ibuf[marks_off + e.to_u64()]
+        e += 1
+    }
+    let e: i32 = 0
+    while e < E {
+        let u: i32 = ibuf[OFF_E_A + e.to_u64()]
+        let w: i32 = ibuf[OFF_E_B + e.to_u64()]
+        let b: bool = ibuf[marks_off + e.to_u64()] == MARK_CROSS
+        if ibuf[marks_off + e.to_u64()] == MARK_EMPTY {
+            if ibuf[SOL_VOTHER + u.to_u64()] >= 2 || ibuf[SOL_VOTHER + w.to_u64()] >= 2 {
+                b = true
+            } else if ibuf[SOL_VCOMP + u.to_u64()] != 0 &&
+                ibuf[SOL_VCOMP + u.to_u64()] == ibuf[SOL_VCOMP + w.to_u64()] {
+                b = paths > 1
+                if paths == 1 {
+                    let old: i32 = ibuf[SOL_BRANCH_A + e.to_u64()]
+                    ibuf[SOL_BRANCH_A + e.to_u64()] = MARK_LINE
+                    b = !dot_solved(mut ibuf, SOL_BRANCH_A)
+                    ibuf[SOL_BRANCH_A + e.to_u64()] = old
+                }
+            }
+        }
+        ibuf[OFF_E_BLOCKED + e.to_u64()] = if b { 1 } else { 0 }
+        e += 1
+    }
+    let f: i32 = 0
+    while f < F {
+        let clue: i32 = ibuf[OFF_F_CLUE + f.to_u64()]
+        if clue != CLUE_BLANK {
+            let off: i32 = ibuf[OFF_F_OFF + f.to_u64()]
+            let len: i32 = face_len(ibuf, f)
+            let n: i32 = 0
+            let free: i32 = 0
+            let k: i32 = 0
+            while k < len {
+                let id: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+                if ibuf[marks_off + id.to_u64()] == MARK_LINE {
+                    n += 1
+                } else if ibuf[marks_off + id.to_u64()] == MARK_EMPTY {
+                    free += 1
+                }
+                k += 1
+            }
+            if free > 0 && !board_allows(clue, n + 1, n + free) && board_allows(clue, n, n) {
+                let k: i32 = 0
+                while k < len {
+                    let id: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+                    if ibuf[marks_off + id.to_u64()] == MARK_EMPTY {
+                        ibuf[OFF_E_BLOCKED + id.to_u64()] = 1
+                    }
+                    k += 1
+                }
+            }
+        }
+        f += 1
+    }
+    let head: i32 = 0
+    let tail: i32 = 0
+    let v: i32 = 0
+    while v < V {
+        let choices: i32 = 0
+        let s: u64 = inc_start(ibuf, v)
+        let en: u64 = inc_end(ibuf, v)
+        let q: u64 = s
+        while q < en {
+            let id: i32 = ibuf[OFF_V_INC_EDGES + q]
+            if ibuf[marks_off + id.to_u64()] == MARK_EMPTY &&
+                ibuf[OFF_E_BLOCKED + id.to_u64()] == 0 {
+                choices += 1
+            }
+            q += 1
+        }
+        ibuf[SOL_DEG + v.to_u64()] = choices
+        if choices == 1 && ibuf[SOL_VOTHER + v.to_u64()] == 0 {
+            ibuf[SOL_QUEUE + tail.to_u64()] = v
+            tail += 1
+        }
+        v += 1
+    }
+    while head < tail {
+        let cur: i32 = ibuf[SOL_QUEUE + head.to_u64()]
+        head += 1
+        let s: u64 = inc_start(ibuf, cur)
+        let en: u64 = inc_end(ibuf, cur)
+        let q: u64 = s
+        while q < en {
+            let id: i32 = ibuf[OFF_V_INC_EDGES + q]
+            if ibuf[marks_off + id.to_u64()] == MARK_EMPTY &&
+                ibuf[OFF_E_BLOCKED + id.to_u64()] == 0 {
+                ibuf[OFF_E_BLOCKED + id.to_u64()] = 1
+                ibuf[SOL_DEG + cur.to_u64()] = ibuf[SOL_DEG + cur.to_u64()] - 1
+                let oth: i32 = other_v(ibuf, id, cur)
+                ibuf[SOL_DEG + oth.to_u64()] = ibuf[SOL_DEG + oth.to_u64()] - 1
+                if ibuf[SOL_DEG + oth.to_u64()] == 1 &&
+                    ibuf[SOL_VOTHER + oth.to_u64()] == 0 {
+                    ibuf[SOL_QUEUE + tail.to_u64()] = oth
+                    tail += 1
+                }
+            }
+            q += 1
+        }
+    }
+}
+
+fn adjacent_clue_face(ibuf: [i32], edge: i32) -> i32 {
+    let F: i32 = ibuf[H_F_COUNT]
+    let f: i32 = 0
+    while f < F {
+        if ibuf[OFF_F_CLUE + f.to_u64()] != CLUE_BLANK {
+            let off: i32 = ibuf[OFF_F_OFF + f.to_u64()]
+            let len: i32 = face_len(ibuf, f)
+            let k: i32 = 0
+            while k < len {
+                if ibuf[OFF_F_EDGES + (off + k).to_u64()] == edge {
+                    return f
+                }
+                k += 1
+            }
+        }
+        f += 1
+    }
+    -1
+}
+
+fn set_nudge(mut ibuf: [i32], edge: i32, mark: i32, tier: i32) -> i32 {
+    ibuf[H_NUDGE_EDGE] = edge
+    ibuf[H_NUDGE_MARK] = mark
+    ibuf[H_NUDGE_TIER] = tier
+    edge
+}
+
+pub fn compute_nudge(mut ibuf: [i32]) -> i32 {
+    let E: i32 = ibuf[H_E_COUNT]
+    let F: i32 = ibuf[H_F_COUNT]
+    let marks: u64 = OFF_E_MARK
+    let e: i32 = 0
+    while e < E {
+        let m: i32 = ibuf[marks + e.to_u64()]
+        if m != MARK_EMPTY &&
+            (m == MARK_LINE) != (ibuf[OFF_E_SOLUTION + e.to_u64()] == MARK_LINE) {
+            return set_nudge(mut ibuf, e, MARK_EMPTY, 0)
+        }
+        e += 1
+    }
+    guide_blocked(mut ibuf, marks)
+    let e: i32 = 0
+    while e < E {
+        let m: i32 = ibuf[marks + e.to_u64()]
+        ibuf[SOL_STATE + e.to_u64()] = if m == MARK_EMPTY &&
+            ibuf[OFF_E_BLOCKED + e.to_u64()] != 0 {
+            MARK_CROSS
+        } else {
+            m
+        }
+        e += 1
+    }
+    solver_init(mut ibuf)
+    ibuf[META_LASTEDGE] = -1
+    let r1: i32 = tier1(mut ibuf, SOL_STATE, true)
+    if r1 > 0 && ibuf[META_LASTEDGE] >= 0 {
+        let edge: i32 = ibuf[META_LASTEDGE]
+        return set_nudge(mut ibuf, edge, ibuf[SOL_STATE + edge.to_u64()], 1)
+    }
+    if r1 >= 0 {
+        ibuf[META_LASTEDGE] = -1
+        let r2: i32 = tier2(mut ibuf, SOL_STATE, true)
+        if r2 > 0 && ibuf[META_LASTEDGE] >= 0 {
+            let edge: i32 = ibuf[META_LASTEDGE]
+            return set_nudge(mut ibuf, edge, ibuf[SOL_STATE + edge.to_u64()], 2)
+        }
+        if r2 >= 0 {
+            let r3: i32 = tier3_step(mut ibuf, SOL_STATE, mini(80, probe_budget(F, false)))
+            if r3 > 0 {
+                let e: i32 = 0
+                while e < E {
+                    if ibuf[marks + e.to_u64()] == MARK_EMPTY &&
+                        ibuf[SOL_STATE + e.to_u64()] != MARK_EMPTY {
+                        return set_nudge(mut ibuf, e, ibuf[SOL_STATE + e.to_u64()], 3)
+                    }
+                    e += 1
+                }
+            }
+        }
+    }
+    let best: i32 = -1
+    let score: i32 = -1
+    let e: i32 = 0
+    while e < E {
+        if ibuf[marks + e.to_u64()] == MARK_EMPTY &&
+            ibuf[OFF_E_SOLUTION + e.to_u64()] == MARK_LINE {
+            let u: i32 = ibuf[OFF_E_A + e.to_u64()]
+            let w: i32 = ibuf[OFF_E_B + e.to_u64()]
+            let s: i32 = inc_count(ibuf, marks, u, MARK_LINE) +
+                inc_count(ibuf, marks, w, MARK_LINE)
+            if s > score {
+                best = e
+                score = s
+            }
+        }
+        e += 1
+    }
+    if best < 0 {
+        return set_nudge(mut ibuf, -1, -1, -1)
+    }
+    set_nudge(mut ibuf, best, MARK_LINE, 3)
+}

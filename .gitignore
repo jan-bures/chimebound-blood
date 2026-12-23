@@ -1,0 +1,7 @@
+# Build outputs, caches, regenerated fixtures, and QA artifacts
+build/
+dist/
+fixtures/golden-fixtures.json
+.blood/
+*.log
+node_modules/

@@ -1,0 +1,115 @@
+namespace chimebound
+
+// Bit-exact Java java.util.Random (48-bit LCG), hashCode, and Math.round helpers.
+
+const RNG_MULT: u64 = 0x5DEE_CE66Du64
+const RNG_ADD: u64 = 0xBu64
+const RNG_MASK: u64 = 0xFFFF_FFFF_FFFFu64
+
+@derive(Copy)
+pub struct JavaRandom {
+    pub state: u64
+}
+
+pub fn java_rng_new(seed: i64) -> JavaRandom {
+    let s: u64 = (seed.to_u64() ^ RNG_MULT) & RNG_MASK
+    JavaRandom { state: s }
+}
+
+@overflow(wrap)
+pub fn java_rng_next(mut r: JavaRandom, bits: u32) -> i32 {
+    r.state = (r.state * RNG_MULT + RNG_ADD) & RNG_MASK
+    let shift: u64 = (48u32 - bits).to_u64()
+    (r.state >> shift).to_u32().to_i32()
+}
+
+pub fn java_rng_next_int_raw(mut r: JavaRandom) -> i32 {
+    java_rng_next(mut r, 32u32)
+}
+
+@overflow(wrap)
+pub fn java_rng_next_int(mut r: JavaRandom, bound: i32) -> i32 {
+    if bound <= 0 {
+        return 0
+    }
+    let bu: u32 = bound.to_u32()
+    // Power-of-two fast path matching OpenJDK java.util.Random.nextInt(int)
+    if (bu & (bu - 1u32)) == 0u32 {
+        let bits31 = java_rng_next(mut r, 31u32)
+        let prod: i64 = (bound.to_i64() * bits31.to_i64()) >> 31i64
+        return prod.to_i32()
+    }
+    loop {
+        let bits = java_rng_next(mut r, 31u32)
+        let val: i32 = bits % bound
+        // Java check: bits - val + (bound - 1) >= 0 (signed 32-bit wrap)
+        let check: i32 = bits - val + (bound - 1)
+        if check >= 0 {
+            return val
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn java_rng_next_long(mut r: JavaRandom) -> i64 {
+    let hi = java_rng_next(mut r, 32u32)
+    let lo = java_rng_next(mut r, 32u32)
+    (hi.to_i64() << 32i64) + lo.to_i64()
+}
+
+@overflow(wrap)
+pub fn java_rng_next_double(mut r: JavaRandom) -> f64 {
+    let hi = java_rng_next(mut r, 26u32)
+    let lo = java_rng_next(mut r, 27u32)
+    let v: i64 = (hi.to_i64() << 27i64) + lo.to_i64()
+    v.to_f64() / 9007199254740992.0
+}
+
+pub fn java_rng_next_float(mut r: JavaRandom) -> f32 {
+    let v = java_rng_next(mut r, 24u32)
+    v.to_f32() / 16777216.0f32
+}
+
+pub fn java_rng_next_bool(mut r: JavaRandom) -> bool {
+    java_rng_next(mut r, 1u32) != 0
+}
+
+@overflow(wrap)
+pub fn java_long_hash(v: i64) -> i32 {
+    let u: u64 = v.to_u64()
+    ((u ^ (u >> 32u64)) & 0xFFFF_FFFFu64).to_u32().to_i32()
+}
+
+@overflow(wrap)
+pub fn java_i32_array_hash(arr: [i32], len: u64) -> i32 {
+    let h: i32 = 1
+    for i in 0..len {
+        h = 31 * h + arr[i]
+    }
+    h
+}
+
+// Java Math.round(float): floor(x + 0.5f)
+pub fn java_round_f32(x: f32) -> i32 {
+    (x + 0.5f32).floor().to_i32()
+}
+
+// Java Math.round(double): floor(x + 0.5)
+pub fn java_round_f64(x: f64) -> i64 {
+    (x + 0.5).floor().to_i64()
+}
+
+@overflow(wrap)
+pub fn seed_from_halves(lo: i32, hi: i32) -> i64 {
+    let u: u64 = (hi.to_u32().to_u64() << 32u64) | lo.to_u32().to_u64()
+    u.to_i64()
+}
+
+pub fn seed_lo(seed: i64) -> i32 {
+    (seed.to_u64() & 0xFFFF_FFFFu64).to_u32().to_i32()
+}
+
+@overflow(wrap)
+pub fn seed_hi(seed: i64) -> i32 {
+    ((seed.to_u64() >> 32u64) & 0xFFFF_FFFFu64).to_u32().to_i32()
+}

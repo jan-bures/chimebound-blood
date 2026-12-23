@@ -1,0 +1,1540 @@
+namespace chimebound
+
+// Board mesh construction: exact port of Board.java + Shapes.java.
+// Pure data -> no unsafe, no globals, no host imports.
+
+// ── Raw-mesh scratch (ibuf) ─────────────────────────────────────────────────
+const RAW_P: u64 = 360544
+const RAW_E: u64 = 360545
+const RAW_C: u64 = 360546
+const RAW_F: u64 = 360547
+const RAW_EA: u64 = 360552
+const RAW_EB: u64 = 376936
+const CELL_OFF: u64 = 393320
+const CELL_EDGES: u64 = 401513
+const EDGE_OWNER: u64 = 467049
+const UF_PARENT: u64 = 483433
+const UF_WEIGHT: u64 = 491625
+const PMAP_LO: u64 = 499817
+const PMAP_HI: u64 = 516201
+const PMAP_VAL: u64 = 532585
+const EMAP_LO: u64 = 548969
+const EMAP_HI: u64 = 565353
+const EMAP_VAL: u64 = 581737
+const HASH_CAP: u64 = 16384
+const HASH_MASK: u64 = 16383
+
+// ── Raw-mesh scratch (fbuf) ─────────────────────────────────────────────────
+const RAW_FX: u64 = 40992
+const RAW_FY: u64 = 49184
+const LEN_BUF: u64 = 57376
+const SUM_X: u64 = 57376
+const SUM_Y: u64 = 65568
+const SUM_C: u64 = 73760
+
+// ── Post-build scratch ──────────────────────────────────────────────────────
+const B_DEG: u64 = 360544
+const B_FILL: u64 = 368736
+
+@overflow(wrap)
+fn key_hash(lo: u32, hi: u32) -> u64 {
+    let h: u32 = lo * 2654435761u32 ^ hi * 2246822519u32
+    let h2: u32 = h ^ (h >> 16u32)
+    (h2 & 16383u32).to_u64()
+}
+
+fn clear_map(mut ibuf: [i32], val_off: u64) {
+    for i in 0..HASH_CAP {
+        ibuf[val_off + i] = -1
+    }
+}
+
+@overflow(wrap)
+fn mesh_point(mut ibuf: [i32], mut fbuf: [f32], x: f64, y: f64) -> i32 {
+    let rx: i64 = java_round_f64(x * 10000.0)
+    let ry: i64 = java_round_f64(y * 10000.0)
+    let key: i64 = (rx << 32i64) | (ry & 0xFFFF_FFFFi64)
+    let klo: i32 = seed_lo(key)
+    let khi: i32 = seed_hi(key)
+    let lo: u32 = klo.to_u32()
+    let hi: u32 = khi.to_u32()
+    let slot: u64 = key_hash(lo, hi)
+    loop {
+        let v: i32 = ibuf[PMAP_VAL + slot]
+        if v < 0 {
+            let idx: i32 = ibuf[RAW_P]
+            ibuf[RAW_P] = idx + 1
+            ibuf[PMAP_LO + slot] = klo
+            ibuf[PMAP_HI + slot] = khi
+            ibuf[PMAP_VAL + slot] = idx
+            fbuf[RAW_FX + idx.to_u64()] = x.to_f32()
+            fbuf[RAW_FY + idx.to_u64()] = y.to_f32()
+            return idx
+        }
+        if ibuf[PMAP_LO + slot].to_u32() == lo && ibuf[PMAP_HI + slot].to_u32() == hi {
+            return v
+        }
+        slot = (slot + 1u64) & HASH_MASK
+    }
+    0
+}
+
+@overflow(wrap)
+fn mesh_face(mut ibuf: [i32], mut fbuf: [f32], vs: [i32], n: u64) -> i32 {
+    let c: i32 = ibuf[RAW_C]
+    ibuf[RAW_C] = c + 1
+    let base: i32 = ibuf[RAW_F]
+    ibuf[CELL_OFF + c.to_u64()] = base
+    for i in 0..n {
+        let u: i32 = vs[i]
+        let w: i32 = vs[(i + 1u64) % n]
+        let mn: i32 = if u < w { u } else { w }
+        let mx: i32 = if u < w { w } else { u }
+        let key: i64 = (mn.to_i64() << 32i64) + mx.to_i64()
+        let klo: i32 = seed_lo(key)
+        let khi: i32 = seed_hi(key)
+        let lo: u32 = klo.to_u32()
+        let hi: u32 = khi.to_u32()
+        let slot: u64 = key_hash(lo, hi)
+        let eid: i32 = loop {
+            let v: i32 = ibuf[EMAP_VAL + slot]
+            if v < 0 {
+                let idx: i32 = ibuf[RAW_E]
+                ibuf[RAW_E] = idx + 1
+                ibuf[EMAP_LO + slot] = klo
+                ibuf[EMAP_HI + slot] = khi
+                ibuf[EMAP_VAL + slot] = idx
+                ibuf[RAW_EA + idx.to_u64()] = u
+                ibuf[RAW_EB + idx.to_u64()] = w
+                break idx
+            }
+            if ibuf[EMAP_LO + slot].to_u32() == lo && ibuf[EMAP_HI + slot].to_u32() == hi {
+                break v
+            }
+            slot = (slot + 1u64) & HASH_MASK
+        }
+        ibuf[CELL_EDGES + (base + i.to_i32()).to_u64()] = eid
+    }
+    ibuf[RAW_F] = base + n.to_i32()
+    c
+}
+
+fn face3(mut ibuf: [i32], mut fbuf: [f32], a: i32, b: i32, c: i32) -> i32 {
+    let vs: [i32; 8] = [a, b, c, 0, 0, 0, 0, 0]
+    mesh_face(mut ibuf, mut fbuf, vs, 3u64)
+}
+
+fn face4(mut ibuf: [i32], mut fbuf: [f32], a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let vs: [i32; 8] = [a, b, c, d, 0, 0, 0, 0]
+    mesh_face(mut ibuf, mut fbuf, vs, 4u64)
+}
+
+fn face5(mut ibuf: [i32], mut fbuf: [f32], a: i32, b: i32, c: i32, d: i32, e: i32) -> i32 {
+    let vs: [i32; 8] = [a, b, c, d, e, 0, 0, 0]
+    mesh_face(mut ibuf, mut fbuf, vs, 5u64)
+}
+
+fn face8(mut ibuf: [i32], mut fbuf: [f32], a: i32, b: i32, c: i32, d: i32,
+         e: i32, f: i32, g: i32, h: i32) -> i32 {
+    let vs: [i32; 8] = [a, b, c, d, e, f, g, h]
+    mesh_face(mut ibuf, mut fbuf, vs, 8u64)
+}
+
+fn abs_i32(v: i32) -> i32 { if v < 0 { -v } else { v } }
+fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+fn max_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn min_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+// ── Board.Mesh helpers ──────────────────────────────────────────────────────
+
+fn mesh_squares(mut ibuf: [i32], mut fbuf: [f32], n: i32, rows: i32, weave: bool) {
+    let j: i32 = 0
+    while j < rows {
+        let i: i32 = 0
+        while i < n {
+            let tl: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64(), j.to_f64())
+            let tr: i32 = mesh_point(mut ibuf, mut fbuf, (i + 1).to_f64(), j.to_f64())
+            let br: i32 = mesh_point(mut ibuf, mut fbuf, (i + 1).to_f64(), (j + 1).to_f64())
+            let bl: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64(), (j + 1).to_f64())
+            if !weave || (i + j) % 2 == 1 {
+                face4(mut ibuf, mut fbuf, tl, tr, br, bl)
+            } else if i % 2 == 0 {
+                face3(mut ibuf, mut fbuf, tl, tr, bl)
+                face3(mut ibuf, mut fbuf, bl, tr, br)
+            } else {
+                face3(mut ibuf, mut fbuf, tl, tr, br)
+                face3(mut ibuf, mut fbuf, br, bl, tl)
+            }
+            i += 1
+        }
+        j += 1
+    }
+}
+
+fn mesh_hexes(mut ibuf: [i32], mut fbuf: [f32], radius: i32, pieces: i32) {
+    let root: f64 = 3.0f64.sqrt()
+    let pi: f64 = std.f64.PI
+    let q: i32 = -radius
+    while q <= radius {
+        let r: i32 = -radius
+        while r <= radius {
+            if abs_i32(q + r) > radius {
+                r += 1
+                continue
+            }
+            let x: f64 = root * (q.to_f64() + 0.5 * r.to_f64())
+            let y: f64 = 1.5 * r.to_f64()
+            let v: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+            let k: i32 = 0
+            while k < 6 {
+                let angle: f64 = pi * (k.to_f64() / 3.0 - 0.5)
+                v[k.to_u64()] = mesh_point(mut ibuf, mut fbuf, x + angle.cos(), y + angle.sin())
+                k += 1
+            }
+            if pieces == 1 || pieces == 6 && (q - r) % 3 != 0 {
+                mesh_face(mut ibuf, mut fbuf, v, 6u64)
+            } else if pieces == 6 {
+                let k: i32 = 0
+                while k < 6 {
+                    let c: i32 = mesh_point(mut ibuf, mut fbuf, x, y)
+                    face3(mut ibuf, mut fbuf, c, v[k.to_u64()], v[((k + 1) % 6).to_u64()])
+                    k += 1
+                }
+            } else {
+                let k: i32 = 0
+                while k < 6 {
+                    let c: i32 = mesh_point(mut ibuf, mut fbuf, x, y)
+                    face4(mut ibuf, mut fbuf, c, v[k.to_u64()],
+                          v[(k + 1).to_u64()], v[((k + 2) % 6).to_u64()])
+                    k += 2
+                }
+            }
+            r += 1
+        }
+        q += 1
+    }
+}
+
+fn mesh_clover(mut ibuf: [i32], mut fbuf: [f32], n: i32) {
+    let j: i32 = 0
+    while j < n {
+        let i: i32 = 0
+        while i < n {
+            let x: i32 = min_i32(i, n - 1 - i)
+            let y: i32 = min_i32(j, n - 1 - j)
+            if x + y < n / 3 || x >= n / 2 - n / 9 && y >= n / 2 - n / 9 {
+                i += 1
+                continue
+            }
+            let a: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64(), j.to_f64())
+            let b: i32 = mesh_point(mut ibuf, mut fbuf, (i + 1).to_f64(), j.to_f64())
+            let c: i32 = mesh_point(mut ibuf, mut fbuf, (i + 1).to_f64(), (j + 1).to_f64())
+            let d: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64(), (j + 1).to_f64())
+            face4(mut ibuf, mut fbuf, a, b, c, d)
+            i += 1
+        }
+        j += 1
+    }
+}
+
+fn mesh_triangles(mut ibuf: [i32], mut fbuf: [f32], radius: i32) {
+    let root: f64 = 3.0f64.sqrt()
+    let span: i32 = radius
+    let j: i32 = -radius
+    while j < radius {
+        let i: i32 = -span
+        while i <= span {
+            let x: f64 = i.to_f64() + 0.5 * j.to_f64()
+            let y: f64 = j.to_f64() * root / 2.0
+            let top: f64 = (radius + span - abs_i32(j)).to_f64() * 0.5
+            let bottom: f64 = (radius + span - abs_i32(j + 1)).to_f64() * 0.5
+            let ax: f64 = x + 0.5
+            if ax.abs() <= bottom && ax.abs() + 0.5 <= top {
+                let a: i32 = mesh_point(mut ibuf, mut fbuf, x, y)
+                let b: i32 = mesh_point(mut ibuf, mut fbuf, x + 1.0, y)
+                let c: i32 = mesh_point(mut ibuf, mut fbuf, x + 0.5, y + root / 2.0)
+                face3(mut ibuf, mut fbuf, a, b, c)
+            }
+            if x.abs() <= top && x.abs() + 0.5 <= bottom {
+                let a: i32 = mesh_point(mut ibuf, mut fbuf, x, y)
+                let b: i32 = mesh_point(mut ibuf, mut fbuf, x + 0.5, y + root / 2.0)
+                let c: i32 = mesh_point(mut ibuf, mut fbuf, x - 0.5, y + root / 2.0)
+                face3(mut ibuf, mut fbuf, a, b, c)
+            }
+            i += 1
+        }
+        j += 1
+    }
+}
+
+fn mesh_octagons(mut ibuf: [i32], mut fbuf: [f32], n: i32) {
+    let d: f64 = 1.0 / (2.0 + 2.0f64.sqrt())
+    let i: i32 = 0
+    while i < n {
+        let j: i32 = 0
+        while j < n {
+            let p0: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64() + d, j.to_f64())
+            let p1: i32 = mesh_point(mut ibuf, mut fbuf, (i + 1).to_f64() - d, j.to_f64())
+            let p2: i32 = mesh_point(mut ibuf, mut fbuf, (i + 1).to_f64(), j.to_f64() + d)
+            let p3: i32 = mesh_point(mut ibuf, mut fbuf, (i + 1).to_f64(), (j + 1).to_f64() - d)
+            let p4: i32 = mesh_point(mut ibuf, mut fbuf, (i + 1).to_f64() - d, (j + 1).to_f64())
+            let p5: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64() + d, (j + 1).to_f64())
+            let p6: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64(), (j + 1).to_f64() - d)
+            let p7: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64(), j.to_f64() + d)
+            face8(mut ibuf, mut fbuf, p0, p1, p2, p3, p4, p5, p6, p7)
+            if i * j > 0 {
+                let q0: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64() - d, j.to_f64())
+                let q1: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64(), j.to_f64() - d)
+                let q2: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64() + d, j.to_f64())
+                let q3: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64(), j.to_f64() + d)
+                face4(mut ibuf, mut fbuf, q0, q1, q2, q3)
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn mesh_ripple(mut ibuf: [i32], mut fbuf: [f32], sides: i32, bands: i32) {
+    let pi: f64 = std.f64.PI
+    let inner: [i32; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let ring: [i32; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                           0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                           0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                           0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let have_inner: bool = false
+    let i: i32 = 0
+    while i <= bands {
+        let rr: f64 = 0.5 / (pi / sides.to_f64()).sin() + i.to_f64() * 1.35
+        let j: i32 = 0
+        while j < sides {
+            let t: f64 = pi * (2.0 * j.to_f64() + 1.0) / sides.to_f64()
+            ring[j.to_u64()] = mesh_point(mut ibuf, mut fbuf, rr * t.cos(), rr * t.sin())
+            j += 1
+        }
+        if !have_inner {
+            mesh_face(mut ibuf, mut fbuf, ring, sides.to_u64())
+        } else {
+            let j: i32 = 0
+            while j < sides {
+                let k: i32 = (j + 1) % sides
+                face4(mut ibuf, mut fbuf, inner[j.to_u64()], inner[k.to_u64()],
+                      ring[k.to_u64()], ring[j.to_u64()])
+                j += 1
+            }
+        }
+        let j: i32 = 0
+        while j < sides {
+            inner[j.to_u64()] = ring[j.to_u64()]
+            j += 1
+        }
+        have_inner = true
+        i += 1
+    }
+}
+
+// ── Shapes.java ─────────────────────────────────────────────────────────────
+
+fn shape_clover_inside(x: f64, y: f64, v: i32, n: i32) -> bool {
+    let pi: f64 = std.f64.PI
+    let nf: f64 = n.to_f64()
+    if y > 0.05 && y < 1.61 && (x - 0.22 * y * y).abs() < max_f64(0.078, 1.38 / nf) {
+        return true
+    }
+    if v == 1 {
+        let i: i32 = 0
+        while i < 3 {
+            let a: f64 = i.to_f64() * 2.0 * pi / 3.0
+            if (x - 0.57 * a.sin()).hypot(y + 0.57 * a.cos()) < 0.48 {
+                return true
+            }
+            i += 1
+        }
+        return x.hypot(y) < 0.4
+    }
+    let u: f64 = (x.abs() + y.abs()) * 0.5
+    let w: f64 = (x.abs() - y.abs()).abs() * 0.5
+    u <= 0.57 && w < 0.12 + 0.49 * u || (u - 0.565).hypot(w - 0.19) < 0.214
+}
+
+fn shape_gate_inside(x: f64, y: f64, v: i32, n: i32) -> bool {
+    let thick: f64 = max_f64(0.085, 1.05 / n.to_f64())
+    y < -0.79 || y < -0.55 && x < 0.79 ||
+        (x - 0.54).abs() < thick || (y + 0.27).abs() < thick && x < 0.9 ||
+        x < thick && y < -0.27 || v == 1 && (y - 0.16).abs() < thick && x < 0.73 ||
+        y > 0.78 && (x - 0.54).abs() < 0.22
+}
+
+fn shape_temple_inside(x: f64, y: f64, v: i32, n: i32) -> bool {
+    if y < 0.15 {
+        return x < max_f64(1.1 / n.to_f64(), 0.1)
+    }
+    if x < 0.31 + 0.14 * y || y > 0.91 && x < 0.78 {
+        return true
+    }
+    let roofs: f64 = if v == 1 { 4.0 } else { 3.0 }
+    let phase: f64 = (y - 0.13) * roofs / 0.78
+    phase < roofs && x < 0.26 + 0.2 * y + 0.64 * (phase - phase.floor())
+}
+
+fn shape_soften(mut ibuf: [i32], mut fbuf: [f32], ecount: i32, pcount: i32) {
+    ibuf[CELL_OFF + ibuf[RAW_C].to_u64()] = ibuf[RAW_F]
+    for i in 0..ecount.to_u64() {
+        ibuf[EDGE_OWNER + i] = 0
+    }
+    let c: i32 = 0
+    while c < ibuf[RAW_C] {
+        let off: i32 = ibuf[CELL_OFF + c.to_u64()]
+        let n: i32 = ibuf[CELL_OFF + (c + 1).to_u64()] - off
+        let k: i32 = 0
+        while k < n {
+            let e: i32 = ibuf[CELL_EDGES + (off + k).to_u64()]
+            ibuf[EDGE_OWNER + e.to_u64()] = ibuf[EDGE_OWNER + e.to_u64()] + 1
+            k += 1
+        }
+        c += 1
+    }
+    for i in 0..pcount.to_u64() {
+        fbuf[SUM_X + i] = 0.0f32
+        fbuf[SUM_Y + i] = 0.0f32
+        fbuf[SUM_C + i] = 0.0f32
+    }
+    let e: i32 = 0
+    while e < ecount {
+        if ibuf[EDGE_OWNER + e.to_u64()] == 1 {
+            let u: i32 = ibuf[RAW_EA + e.to_u64()]
+            let w: i32 = ibuf[RAW_EB + e.to_u64()]
+            let j: i32 = 0
+            while j < 2 {
+                let idx: i32 = if j == 0 { u } else { w }
+                let oth: i32 = if j == 0 { w } else { u }
+                let iu: u64 = idx.to_u64()
+                let ou: u64 = oth.to_u64()
+                fbuf[SUM_X + iu] = fbuf[SUM_X + iu] + fbuf[RAW_FX + ou]
+                fbuf[SUM_Y + iu] = fbuf[SUM_Y + iu] + fbuf[RAW_FY + ou]
+                fbuf[SUM_C + iu] = fbuf[SUM_C + iu] + 1.0f32
+                j += 1
+            }
+        }
+        e += 1
+    }
+    let i: i32 = 0
+    while i < pcount {
+        let iu: u64 = i.to_u64()
+        if fbuf[SUM_C + iu] == 2.0f32 {
+            fbuf[RAW_FX + iu] = fbuf[RAW_FX + iu] * 0.56f32 + fbuf[SUM_X + iu] * 0.22f32
+            fbuf[RAW_FY + iu] = fbuf[RAW_FY + iu] * 0.56f32 + fbuf[SUM_Y + iu] * 0.22f32
+        }
+        i += 1
+    }
+}
+
+fn shapes_lattice(mut ibuf: [i32], mut fbuf: [f32], pattern: i32, v: i32, n: i32) {
+    let rows: i32 = if pattern == 9 { n + n / 3 } else if pattern == 11 { n + 2 } else { n }
+    let nf: f64 = n.to_f64()
+    let j: i32 = 0
+    while j < rows {
+        let i: i32 = 0
+        while i < n {
+            let x: f64 = (2.0 * i.to_f64() + 1.0 - nf) / nf
+            let y: f64 = (2.0 * j.to_f64() + 1.0 - nf) / nf
+            let a: f64 = x.abs()
+            let b: f64 = y.abs()
+            let inside: bool = if pattern == 0 {
+                if v == 1 { a + b <= 1.32 } else { min_f64(a, b) < 0.36 }
+            } else if pattern == 7 {
+                if v == 1 { max_f64(a, b) > 0.3 } else { a + 0.55 * b < 1.12 && a + b > 0.34 }
+            } else if pattern == 9 {
+                shape_clover_inside(x, y, v, n)
+            } else if pattern == 10 {
+                shape_gate_inside(a, y, v, n)
+            } else if pattern == 11 {
+                shape_temple_inside(a, (j.to_f64() + 0.5) / rows.to_f64(), v, n)
+            } else if pattern == 17 {
+                if v == 0 {
+                    b < 0.42 + 0.76 * a && a + b < 1.55
+                } else if v == 1 {
+                    (y - 0.72 * a + 0.30).abs() < 0.67
+                } else {
+                    a + b <= 1.12
+                }
+            } else {
+                true
+            }
+            if !inside {
+                i += 1
+                continue
+            }
+            let tl: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64(), j.to_f64())
+            let tr: i32 = mesh_point(mut ibuf, mut fbuf, (i + 1).to_f64(), j.to_f64())
+            let br: i32 = mesh_point(mut ibuf, mut fbuf, (i + 1).to_f64(), (j + 1).to_f64())
+            let bl: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64(), (j + 1).to_f64())
+            let split: bool = if pattern == 3 {
+                if v == 1 { i % 2 == 0 } else { j % 3 != 1 }
+            } else if pattern == 9 || pattern == 10 || pattern == 11 {
+                v == 2 && (i + j) % 2 == 0
+            } else if pattern == 17 {
+                v == 1 || (abs_i32(i - n / 2) + abs_i32(j - n / 2)) % 3 != 0
+            } else {
+                false
+            }
+            if !split {
+                face4(mut ibuf, mut fbuf, tl, tr, br, bl)
+            } else {
+                let cond: bool = if pattern == 3 {
+                    if v == 1 { j % 2 == 0 } else { i % 2 == 0 }
+                } else {
+                    (x * y < 0.0) != (v == 1 && j % 2 == 0)
+                }
+                if cond {
+                    face3(mut ibuf, mut fbuf, tl, tr, bl)
+                    face3(mut ibuf, mut fbuf, bl, tr, br)
+                } else {
+                    face3(mut ibuf, mut fbuf, tl, tr, br)
+                    face3(mut ibuf, mut fbuf, br, bl, tl)
+                }
+            }
+            i += 1
+        }
+        j += 1
+    }
+    if pattern == 9 {
+        shape_soften(mut ibuf, mut fbuf, ibuf[RAW_E], ibuf[RAW_P])
+    }
+    if pattern == 10 || pattern == 11 {
+        let pcount: i32 = ibuf[RAW_P]
+        let i: i32 = 0
+        while i < pcount {
+            let iu: u64 = i.to_u64()
+            let xf: f32 = 2.0f32 * fbuf[RAW_FX + iu] / n.to_f32() - 1.0f32
+            let x: f64 = xf.to_f64()
+            let py: f32 = (fbuf[RAW_FY + iu].to_f64() - nf * 0.064 * x * x).to_f32()
+            fbuf[RAW_FY + iu] = py
+            if pattern == 10 {
+                let q: f64 = (py / nf.to_f32()).to_f64() - 0.3
+                fbuf[RAW_FX + iu] = (fbuf[RAW_FX + iu].to_f64() +
+                    q * x * nf * 0.13).to_f32()
+            }
+            i += 1
+        }
+    }
+}
+
+fn shapes_hex(mut ibuf: [i32], mut fbuf: [f32], pattern: i32, v: i32, n: i32) {
+    let root: f64 = 3.0f64.sqrt()
+    let pi: f64 = std.f64.PI
+    let radius: i32 = if pattern == 1 { n + 1 } else if pattern == 12 { n + 1 } else { n }
+    let q: i32 = -radius
+    while q <= radius {
+        let r: i32 = -radius
+        while r <= radius {
+            let d: i32 = max_i32(abs_i32(q), max_i32(abs_i32(r), abs_i32(q + r)))
+            let axis: i32 = min_i32(abs_i32(q), min_i32(abs_i32(r), abs_i32(q + r)))
+            let skip: bool = if pattern == 1 && v == 2 {
+                abs_i32(q) > n || abs_i32(r) > n
+            } else {
+                d > radius
+            }
+            if skip {
+                r += 1
+                continue
+            }
+            if pattern == 1 && v == 1 && d < max_i32(1, radius / 3) {
+                r += 1
+                continue
+            }
+            if pattern == 12 && d.to_f64() > radius.to_f64() * 0.61 &&
+                axis > max_i32(0, (radius - d) / 2) {
+                r += 1
+                continue
+            }
+            let x: f64 = root * (q.to_f64() + r.to_f64() * 0.5)
+            let y: f64 = 1.5 * r.to_f64()
+            let corners: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+            let k: i32 = 0
+            while k < 6 {
+                let a: f64 = pi * (k.to_f64() / 3.0 - 0.5)
+                corners[k.to_u64()] = mesh_point(mut ibuf, mut fbuf, x + a.cos(), y + a.sin())
+                k += 1
+            }
+            let single: bool = pattern == 1 ||
+                pattern == 12 && (v == 0 || v == 1 && d % 2 == 1) ||
+                pattern == 8 && (if v == 1 { (q - r) % 3 == 0 } else { q % 2 != 0 })
+            if single {
+                mesh_face(mut ibuf, mut fbuf, corners, 6u64)
+                r += 1
+                continue
+            }
+            let cxo: f64 = if pattern == 16 && v == 2 {
+                0.29 * (d.to_f64() * pi / 2.0).cos()
+            } else { 0.0 }
+            let cyo: f64 = if pattern == 16 && v == 2 {
+                0.29 * (d.to_f64() * pi / 2.0).sin()
+            } else { 0.0 }
+            let center: i32 = mesh_point(mut ibuf, mut fbuf, x + cxo, y + cyo)
+            if pattern == 2 {
+                let offset: i32 = if v == 1 { abs_i32(q) % 2 } else { d % 2 }
+                let k: i32 = offset
+                while k < 6 {
+                    face4(mut ibuf, mut fbuf, center, corners[k.to_u64()],
+                          corners[((k + 1) % 6).to_u64()], corners[((k + 2) % 6).to_u64()])
+                    k += 2
+                }
+            } else if pattern == 16 {
+                let mid: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+                let k: i32 = 0
+                while k < 6 {
+                    let a: f64 = pi * (k.to_f64() / 3.0 - 1.0 / 3.0)
+                    mid[k.to_u64()] = mesh_point(mut ibuf, mut fbuf,
+                        x + root / 2.0 * a.cos(), y + root / 2.0 * a.sin())
+                    k += 1
+                }
+                let k: i32 = 0
+                while k < 6 {
+                    if v == 1 && k % 2 == 0 {
+                        face3(mut ibuf, mut fbuf, center, mid[((k + 5) % 6).to_u64()],
+                              corners[k.to_u64()])
+                        face3(mut ibuf, mut fbuf, center, corners[k.to_u64()],
+                              mid[k.to_u64()])
+                    } else {
+                        face4(mut ibuf, mut fbuf, center, mid[((k + 5) % 6).to_u64()],
+                              corners[k.to_u64()], mid[k.to_u64()])
+                    }
+                    k += 1
+                }
+            } else {
+                let k: i32 = 0
+                while k < 6 {
+                    face3(mut ibuf, mut fbuf, center, corners[k.to_u64()],
+                          corners[((k + 1) % 6).to_u64()])
+                    k += 1
+                }
+            }
+            r += 1
+        }
+        q += 1
+    }
+}
+
+fn shapes_cairo(mut ibuf: [i32], mut fbuf: [f32], n: i32, v: i32) {
+    let root: f64 = 3.0f64.sqrt()
+    let delta: f64 = 0.5 - 0.5 / root
+    let nf: f64 = n.to_f64()
+    let i: i32 = 0
+    while i < n {
+        let j: i32 = 0
+        while j < n {
+            let a: f64 = (i.to_f64() + 0.5 - nf * 0.5).abs()
+            let b: f64 = (j.to_f64() + 0.5 - nf * 0.5).abs()
+            if v == 1 && a + b > nf * 0.60 || v == 2 && max_f64(a, b) < nf * 0.17 && n > 4 {
+                j += 1
+                continue
+            }
+            let k: i32 = 0
+            while k < 2 {
+                if k == 0 && j == 0 || k == 1 && i == 0 {
+                    k += 1
+                    continue
+                }
+                let side: i32 = if (i + j + k) % 2 == 0 { 1 } else { -1 }
+                if v == 2 && n == 4 &&
+                    (k == 0 && j == 2 && i == 2 || k == 1 && i == 2 && j == 2) {
+                    k += 1
+                    continue
+                }
+                let first: i32 = mesh_point(mut ibuf, mut fbuf, i.to_f64(), j.to_f64())
+                let last: i32 = mesh_point(mut ibuf, mut fbuf,
+                    (i + 1 - k).to_f64(), (j + k).to_f64())
+                if k == 0 {
+                    let p1: i32 = mesh_point(mut ibuf, mut fbuf,
+                        i.to_f64() + 0.5 - delta, j.to_f64() + side.to_f64() * 0.5)
+                    let p2: i32 = mesh_point(mut ibuf, mut fbuf,
+                        i.to_f64() + 0.5 + delta, j.to_f64() + side.to_f64() * 0.5)
+                    let p3: i32 = mesh_point(mut ibuf, mut fbuf,
+                        i.to_f64() + 0.5, j.to_f64() - side.to_f64() * (0.5 - delta))
+                    face5(mut ibuf, mut fbuf, first, p1, p2, last, p3)
+                } else {
+                    let p1: i32 = mesh_point(mut ibuf, mut fbuf,
+                        i.to_f64() + side.to_f64() * 0.5, j.to_f64() + 0.5 - delta)
+                    let p2: i32 = mesh_point(mut ibuf, mut fbuf,
+                        i.to_f64() + side.to_f64() * 0.5, j.to_f64() + 0.5 + delta)
+                    let p3: i32 = mesh_point(mut ibuf, mut fbuf,
+                        i.to_f64() - side.to_f64() * (0.5 - delta), j.to_f64() + 0.5)
+                    face5(mut ibuf, mut fbuf, first, p1, p2, last, p3)
+                }
+                k += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn shapes_multigrid(mut ibuf: [i32], mut fbuf: [f32], families: i32, radius: i32, variant: i32) {
+    let pi: f64 = std.f64.PI
+    let xs: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let ys: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let shift: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let i: i32 = 0
+    while i < families {
+        let a: f64 = pi * i.to_f64() * (if families == 5 { 0.4 } else { 0.25 }) - pi / 2.0
+        xs[i.to_u64()] = a.cos()
+        ys[i.to_u64()] = a.sin()
+        shift[i.to_u64()] = if families == 4 {
+            0.5
+        } else if variant == 0 {
+            0.2
+        } else if variant == 1 {
+            0.4
+        } else {
+            0.2 + 0.117 * (i.to_f64() * 2.7).cos()
+        }
+        i += 1
+    }
+    let range: i32 = radius + 2
+    let i: i32 = 0
+    while i < families {
+        let j: i32 = i + 1
+        while j < families {
+            let det: f64 = xs[i.to_u64()] * ys[j.to_u64()] - xs[j.to_u64()] * ys[i.to_u64()]
+            let u: i32 = -range
+            while u <= range {
+                let vv: i32 = -range
+                while vv <= range {
+                    let a: f64 = u.to_f64() - shift[i.to_u64()]
+                    let b: f64 = vv.to_f64() - shift[j.to_u64()]
+                    let px: f64 = (a * ys[j.to_u64()] - b * ys[i.to_u64()]) / det
+                    let py: f64 = (b * xs[i.to_u64()] - a * xs[j.to_u64()]) / det
+                    let sx: f64 = 0.0
+                    let sy: f64 = 0.0
+                    let k: i32 = 0
+                    while k < families {
+                        let index: f64 = if k == i {
+                            u.to_f64() - 1.0
+                        } else if k == j {
+                            vv.to_f64() - 1.0
+                        } else {
+                            (px * xs[k.to_u64()] + py * ys[k.to_u64()] + shift[k.to_u64()]).floor()
+                        }
+                        sx += index * xs[k.to_u64()]
+                        sy += index * ys[k.to_u64()]
+                        k += 1
+                    }
+                    let cx: f64 = sx + (xs[i.to_u64()] + xs[j.to_u64()]) * 0.5
+                    let cy: f64 = sy + (ys[i.to_u64()] + ys[j.to_u64()]) * 0.5
+                    let dist: f64 = cx.hypot(cy)
+                    let angle: f64 = cy.atan2(cx)
+                    let keep: bool = if families == 4 {
+                        let reach: f64 = if variant == 1 {
+                            1.0
+                        } else {
+                            0.86 + 0.16 * ((if variant == 2 { 4.0f64 } else { 8.0f64 }) * angle).cos()
+                        }
+                        !(dist > radius.to_f64() * reach ||
+                          variant == 1 && dist < radius.to_f64() * 0.27)
+                    } else {
+                        let lim: f64 = if variant == 1 {
+                            radius.to_f64() * (1.0 + 0.13 * (5.0 * angle - pi * 0.5).cos())
+                        } else {
+                            radius.to_f64()
+                        }
+                        !(dist > lim)
+                    }
+                    if keep {
+                        let p0: i32 = mesh_point(mut ibuf, mut fbuf, sx, sy)
+                        let p1: i32 = mesh_point(mut ibuf, mut fbuf,
+                            sx + xs[i.to_u64()], sy + ys[i.to_u64()])
+                        let p2: i32 = mesh_point(mut ibuf, mut fbuf,
+                            sx + xs[i.to_u64()] + xs[j.to_u64()],
+                            sy + ys[i.to_u64()] + ys[j.to_u64()])
+                        let p3: i32 = mesh_point(mut ibuf, mut fbuf,
+                            sx + xs[j.to_u64()], sy + ys[j.to_u64()])
+                        face4(mut ibuf, mut fbuf, p0, p1, p2, p3)
+                    }
+                    vv += 1
+                }
+                u += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn shapes_build(mut ibuf: [i32], mut fbuf: [f32], pattern: i32, v: i32, n: i32, size: i32) {
+    if pattern == 0 || pattern == 3 || pattern == 7 || pattern == 9 ||
+        pattern == 10 || pattern == 11 || pattern == 17 {
+        shapes_lattice(mut ibuf, mut fbuf, pattern, v, n)
+    } else if pattern == 1 || pattern == 2 || pattern == 8 || pattern == 12 || pattern == 16 {
+        shapes_hex(mut ibuf, mut fbuf, pattern, v, n)
+    } else if pattern == 4 {
+        if v == 1 {
+            let root: f64 = 3.0f64.sqrt()
+            let i: i32 = 0
+            while i < 2 * n {
+                let j: i32 = 0
+                while j < 2 * n {
+                    let x: f64 = i.to_f64() + j.to_f64() * 0.5
+                    let y: f64 = j.to_f64() * root * 0.5
+                    let a: i32 = mesh_point(mut ibuf, mut fbuf, x, y)
+                    let b: i32 = mesh_point(mut ibuf, mut fbuf, x + 1.0, y)
+                    let c: i32 = mesh_point(mut ibuf, mut fbuf, x + 0.5, y + root * 0.5)
+                    face3(mut ibuf, mut fbuf, a, b, c)
+                    let d: i32 = mesh_point(mut ibuf, mut fbuf, x + 1.5, y + root * 0.5)
+                    face3(mut ibuf, mut fbuf, b, c, d)
+                    j += 1
+                }
+                i += 1
+            }
+        } else {
+            mesh_triangles(mut ibuf, mut fbuf, n + 1)
+        }
+    } else if pattern == 5 {
+        mesh_octagons(mut ibuf, mut fbuf, n + 1)
+    } else if pattern == 6 {
+        mesh_ripple(mut ibuf, mut fbuf, n, board_ring_count(size))
+        let pcount: i32 = ibuf[RAW_P]
+        let i: i32 = 0
+        while i < pcount {
+            let iu: u64 = i.to_u64()
+            let px: f64 = fbuf[RAW_FX + iu].to_f64()
+            let py: f64 = fbuf[RAW_FY + iu].to_f64()
+            let r0: f64 = px.hypot(py)
+            let a0: f64 = py.atan2(px)
+            let r: f64 = if v == 1 { r0 } else { r0 * (1.0 + 0.12 * (4.0 * a0 + std.f64.PI * 0.5).cos()) }
+            let a: f64 = if v == 1 { a0 + 0.65 * r0.ln() } else { a0 }
+            fbuf[RAW_FX + iu] = (r * a.cos()).to_f32()
+            fbuf[RAW_FY + iu] = (r * a.sin()).to_f32()
+            i += 1
+        }
+    } else if pattern == 13 {
+        shapes_multigrid(mut ibuf, mut fbuf, 5, n, v)
+    } else if pattern == 14 {
+        shapes_multigrid(mut ibuf, mut fbuf, 4, n, v)
+    } else if pattern == 15 {
+        shapes_cairo(mut ibuf, mut fbuf, n, v)
+    }
+}
+
+fn board_ring_count(size: i32) -> i32 {
+    if size == 0 { 4 } else if size == 1 { 6 } else if size == 2 { 10 } else { 16 }
+}
+
+fn board_dim(pattern: i32, size: i32) -> i32 {
+    let s: i32 = size
+    if pattern == 0 { if s == 0 { 8 } else if s == 1 { 12 } else if s == 2 { 15 } else { 30 } }
+    else if pattern == 1 { if s == 0 { 3 } else if s == 1 { 5 } else if s == 2 { 9 } else { 15 } }
+    else if pattern == 2 { if s == 0 { 2 } else if s == 1 { 3 } else if s == 2 { 5 } else { 9 } }
+    else if pattern == 3 { if s == 0 { 6 } else if s == 1 { 10 } else if s == 2 { 14 } else { 24 } }
+    else if pattern == 4 { if s == 0 { 3 } else if s == 1 { 5 } else if s == 2 { 7 } else { 12 } }
+    else if pattern == 5 { if s == 0 { 6 } else if s == 1 { 9 } else if s == 2 { 13 } else { 20 } }
+    else if pattern == 6 { if s == 0 { 14 } else if s == 1 { 20 } else if s == 2 { 32 } else { 48 } }
+    else if pattern == 7 { if s == 0 { 9 } else if s == 1 { 13 } else if s == 2 { 21 } else { 31 } }
+    else if pattern == 8 { if s == 0 { 2 } else if s == 1 { 3 } else if s == 2 { 6 } else { 10 } }
+    else if pattern == 9 { if s == 0 { 11 } else if s == 1 { 15 } else if s == 2 { 25 } else { 41 } }
+    else if pattern == 10 { if s == 0 { 11 } else if s == 1 { 17 } else if s == 2 { 25 } else { 43 } }
+    else if pattern == 11 { if s == 0 { 11 } else if s == 1 { 15 } else if s == 2 { 25 } else { 43 } }
+    else if pattern == 12 { if s == 0 { 4 } else if s == 1 { 6 } else if s == 2 { 9 } else { 13 } }
+    else if pattern == 13 { if s == 0 { 4 } else if s == 1 { 6 } else if s == 2 { 10 } else { 16 } }
+    else if pattern == 14 { if s == 0 { 5 } else if s == 1 { 8 } else if s == 2 { 12 } else { 18 } }
+    else if pattern == 15 { if s == 0 { 6 } else if s == 1 { 9 } else if s == 2 { 14 } else { 22 } }
+    else if pattern == 16 { if s == 0 { 2 } else if s == 1 { 3 } else if s == 2 { 5 } else { 7 } }
+    else { if s == 0 { 9 } else if s == 1 { 13 } else if s == 2 { 19 } else { 30 } }
+}
+
+fn board_dim_original(pattern: i32, size: i32) -> i32 {
+    let s: i32 = size
+    if pattern == 0 { if s == 0 { 5 } else if s == 1 { 8 } else if s == 2 { 15 } else { 30 } }
+    else if pattern == 1 { if s == 0 { 1 } else if s == 1 { 2 } else if s == 2 { 5 } else { 11 } }
+    else if pattern == 2 { if s == 0 { 1 } else if s == 1 { 2 } else if s == 2 { 4 } else { 9 } }
+    else if pattern == 3 { if s == 0 { 4 } else if s == 1 { 7 } else if s == 2 { 12 } else { 24 } }
+    else if pattern == 4 { if s == 0 { 2 } else if s == 1 { 3 } else if s == 2 { 6 } else { 12 } }
+    else if pattern == 5 { if s == 0 { 3 } else if s == 1 { 5 } else if s == 2 { 10 } else { 20 } }
+    else if pattern == 6 { if s == 0 { 8 } else if s == 1 { 12 } else if s == 2 { 24 } else { 48 } }
+    else if pattern == 7 { if s == 0 { 5 } else if s == 1 { 9 } else if s == 2 { 15 } else { 31 } }
+    else { if s == 0 { 1 } else if s == 1 { 2 } else if s == 2 { 5 } else { 10 } }
+}
+
+fn board_size12_v0(size: i32) -> i32 {
+    if size == 0 { 5 } else if size == 1 { 8 } else if size == 2 { 12 } else { 19 }
+}
+fn board_size12_v2(size: i32) -> i32 {
+    if size == 0 { 2 } else if size == 1 { 3 } else if size == 2 { 6 } else { 11 }
+}
+
+// ── Output mesh writers (final Board.Mesh) ──────────────────────────────────
+
+@overflow(wrap)
+fn out_point(mut ibuf: [i32], mut fbuf: [f32], x: f64, y: f64) -> i32 {
+    let rx: i64 = java_round_f64(x * 10000.0)
+    let ry: i64 = java_round_f64(y * 10000.0)
+    let key: i64 = (rx << 32i64) | (ry & 0xFFFF_FFFFi64)
+    let klo: i32 = seed_lo(key)
+    let khi: i32 = seed_hi(key)
+    let lo: u32 = klo.to_u32()
+    let hi: u32 = khi.to_u32()
+    let slot: u64 = key_hash(lo, hi)
+    loop {
+        let v: i32 = ibuf[PMAP_VAL + slot]
+        if v < 0 {
+            let idx: i32 = ibuf[RAW_P]
+            ibuf[RAW_P] = idx + 1
+            ibuf[PMAP_LO + slot] = klo
+            ibuf[PMAP_HI + slot] = khi
+            ibuf[PMAP_VAL + slot] = idx
+            fbuf[FOFF_V_X + idx.to_u64()] = x.to_f32()
+            fbuf[FOFF_V_Y + idx.to_u64()] = y.to_f32()
+            return idx
+        }
+        if ibuf[PMAP_LO + slot].to_u32() == lo && ibuf[PMAP_HI + slot].to_u32() == hi {
+            return v
+        }
+        slot = (slot + 1u64) & HASH_MASK
+    }
+    0
+}
+
+@overflow(wrap)
+fn out_face(mut ibuf: [i32], mut fbuf: [f32], vs: [i32], n: u64) -> i32 {
+    let c: i32 = ibuf[RAW_C]
+    ibuf[RAW_C] = c + 1
+    let base: i32 = ibuf[RAW_F]
+    ibuf[RAW_F] = base + n.to_i32()
+    ibuf[OFF_F_OFF + c.to_u64()] = base
+    for i in 0..n {
+        let u: i32 = vs[i]
+        let w: i32 = vs[(i + 1u64) % n]
+        let mn: i32 = if u < w { u } else { w }
+        let mx: i32 = if u < w { w } else { u }
+        let key: i64 = (mn.to_i64() << 32i64) + mx.to_i64()
+        let klo: i32 = seed_lo(key)
+        let khi: i32 = seed_hi(key)
+        let lo: u32 = klo.to_u32()
+        let hi: u32 = khi.to_u32()
+        let slot: u64 = key_hash(lo, hi)
+        let eid: i32 = loop {
+            let v: i32 = ibuf[EMAP_VAL + slot]
+            if v < 0 {
+                let idx: i32 = ibuf[RAW_E]
+                ibuf[RAW_E] = idx + 1
+                ibuf[EMAP_LO + slot] = klo
+                ibuf[EMAP_HI + slot] = khi
+                ibuf[EMAP_VAL + slot] = idx
+                ibuf[OFF_E_A + idx.to_u64()] = u
+                ibuf[OFF_E_B + idx.to_u64()] = w
+                break idx
+            }
+            if ibuf[EMAP_LO + slot].to_u32() == lo && ibuf[EMAP_HI + slot].to_u32() == hi {
+                break v
+            }
+            slot = (slot + 1u64) & HASH_MASK
+        }
+        ibuf[OFF_F_EDGES + (base + i.to_i32()).to_u64()] = eid
+    }
+    c
+}
+
+fn uf_root(mut ibuf: [i32], x0: i32) -> i32 {
+    let x: i32 = x0
+    while ibuf[UF_PARENT + x.to_u64()] != x {
+        let p: i32 = ibuf[UF_PARENT + x.to_u64()]
+        let gp: i32 = ibuf[UF_PARENT + p.to_u64()]
+        ibuf[UF_PARENT + x.to_u64()] = gp
+        x = gp
+    }
+    x
+}
+
+fn mesh_finish(mut ibuf: [i32], mut fbuf: [f32], p: i32, v: i32, n: i32) {
+    let raw_c: i32 = ibuf[RAW_C]
+    let raw_e: i32 = ibuf[RAW_E]
+    // Reset final mesh counters and id maps.
+    ibuf[RAW_P] = 0
+    ibuf[RAW_E] = 0
+    ibuf[RAW_C] = 0
+    ibuf[RAW_F] = 0
+    clear_map(mut ibuf, PMAP_VAL)
+    clear_map(mut ibuf, EMAP_VAL)
+    for i in 0..raw_e.to_u64() {
+        ibuf[EDGE_OWNER + i] = -1
+    }
+    for i in 0..raw_c.to_u64() {
+        ibuf[UF_PARENT + i] = i.to_i32()
+        ibuf[UF_WEIGHT + i] = 0
+    }
+    let nf: f64 = n.to_f64()
+    let i: i32 = 0
+    while i < raw_c {
+        let off: i32 = ibuf[CELL_OFF + i.to_u64()]
+        let len: i32 = ibuf[CELL_OFF + (i + 1).to_u64()] - off
+        let skip: bool = if p == 4 && v == 2 || p == 5 {
+            let cx0: f64 = 0.0
+            let cy0: f64 = 0.0
+            let k: i32 = 0
+            while k < len {
+                let e: i32 = ibuf[CELL_EDGES + (off + k).to_u64()]
+                let u: i32 = ibuf[RAW_EA + e.to_u64()]
+                let w: i32 = ibuf[RAW_EB + e.to_u64()]
+                cx0 += fbuf[RAW_FX + u.to_u64()].to_f64() +
+                    fbuf[RAW_FX + w.to_u64()].to_f64()
+                cy0 += fbuf[RAW_FY + u.to_u64()].to_f64() +
+                    fbuf[RAW_FY + w.to_u64()].to_f64()
+                k += 1
+            }
+            let cx: f64 = cx0 / (2.0 * len.to_f64())
+            let cy: f64 = cy0 / (2.0 * len.to_f64())
+            let drop: bool = if p == 4 && cx.hypot(cy) < (nf + 1.0) * 0.29 {
+                true
+            } else if p == 5 {
+                let a: f64 = (cx - (nf + 1.0) * 0.5).abs()
+                let b: f64 = (cy - (nf + 1.0) * 0.5).abs()
+                v == 1 && a + b > (nf + 1.0) * 0.65 ||
+                    v == 2 && max_f64(a, b) < (nf + 1.0) * 0.19
+            } else {
+                false
+            }
+            drop
+        } else {
+            false
+        }
+        if !skip {
+            ibuf[UF_WEIGHT + i.to_u64()] = 1
+            let k: i32 = 0
+            while k < len {
+                let e: i32 = ibuf[CELL_EDGES + (off + k).to_u64()]
+                let owner: i32 = ibuf[EDGE_OWNER + e.to_u64()]
+                if owner >= 0 {
+                    let r: i32 = uf_root(mut ibuf, owner)
+                    if r != i {
+                        ibuf[UF_PARENT + r.to_u64()] = i
+                        ibuf[UF_WEIGHT + i.to_u64()] =
+                            ibuf[UF_WEIGHT + i.to_u64()] + ibuf[UF_WEIGHT + r.to_u64()]
+                    }
+                }
+                ibuf[EDGE_OWNER + e.to_u64()] = i
+                k += 1
+            }
+        }
+        i += 1
+    }
+    let best: i32 = 0
+    let i: i32 = 1
+    while i < raw_c {
+        if ibuf[UF_WEIGHT + i.to_u64()] > ibuf[UF_WEIGHT + best.to_u64()] {
+            best = i
+        }
+        i += 1
+    }
+    let i: i32 = 0
+    while i < raw_c {
+        if uf_root(mut ibuf, i) == best {
+            let off: i32 = ibuf[CELL_OFF + i.to_u64()]
+            let len: i32 = ibuf[CELL_OFF + (i + 1).to_u64()] - off
+            let verts: [i32; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            let k: i32 = 0
+            while k < len {
+                let e: i32 = ibuf[CELL_EDGES + (off + k).to_u64()]
+                let ne: i32 = ibuf[CELL_EDGES + (off + (k + 1) % len).to_u64()]
+                let ea: i32 = ibuf[RAW_EA + e.to_u64()]
+                let eb: i32 = ibuf[RAW_EB + e.to_u64()]
+                let na: i32 = ibuf[RAW_EA + ne.to_u64()]
+                let nb: i32 = ibuf[RAW_EB + ne.to_u64()]
+                let id: i32 = if ea == na || ea == nb { ea } else { eb }
+                verts[k.to_u64()] = out_point(mut ibuf, mut fbuf,
+                    fbuf[RAW_FX + id.to_u64()].to_f64(),
+                    fbuf[RAW_FY + id.to_u64()].to_f64())
+                k += 1
+            }
+            out_face(mut ibuf, mut fbuf, verts, len.to_u64())
+        }
+        i += 1
+    }
+}
+
+fn select_median(mut fbuf: [f32], n: i32) -> f32 {
+    let k: i32 = n / 2
+    let l: i32 = 0
+    let r: i32 = n - 1
+    if n <= 0 {
+        return 0.0f32
+    }
+    while l < r {
+        let pivot: f32 = fbuf[LEN_BUF + ((l + r) / 2).to_u64()]
+        let i: i32 = l
+        let j: i32 = r
+        while i <= j {
+            while fbuf[LEN_BUF + i.to_u64()] < pivot {
+                i += 1
+            }
+            while fbuf[LEN_BUF + j.to_u64()] > pivot {
+                j -= 1
+            }
+            if i <= j {
+                let t: f32 = fbuf[LEN_BUF + i.to_u64()]
+                fbuf[LEN_BUF + i.to_u64()] = fbuf[LEN_BUF + j.to_u64()]
+                fbuf[LEN_BUF + j.to_u64()] = t
+                i += 1
+                j -= 1
+            }
+        }
+        if k <= j {
+            r = j
+        } else if k >= i {
+            l = i
+        } else {
+            break
+        }
+    }
+    fbuf[LEN_BUF + k.to_u64()]
+}
+
+fn mesh_copy_raw(mut ibuf: [i32], mut fbuf: [f32]) {
+    let pcount: i32 = ibuf[RAW_P]
+    let ecount: i32 = ibuf[RAW_E]
+    let ccount: i32 = ibuf[RAW_C]
+    let flat: i32 = ibuf[RAW_F]
+    let i: i32 = 0
+    while i < pcount {
+        let iu: u64 = i.to_u64()
+        fbuf[FOFF_V_X + iu] = fbuf[RAW_FX + iu]
+        fbuf[FOFF_V_Y + iu] = fbuf[RAW_FY + iu]
+        i += 1
+    }
+    let e: i32 = 0
+    while e < ecount {
+        let eu: u64 = e.to_u64()
+        ibuf[OFF_E_A + eu] = ibuf[RAW_EA + eu]
+        ibuf[OFF_E_B + eu] = ibuf[RAW_EB + eu]
+        e += 1
+    }
+    let k: i32 = 0
+    while k < flat {
+        ibuf[OFF_F_EDGES + k.to_u64()] = ibuf[CELL_EDGES + k.to_u64()]
+        k += 1
+    }
+    let c: i32 = 0
+    while c <= ccount {
+        ibuf[OFF_F_OFF + c.to_u64()] = ibuf[CELL_OFF + c.to_u64()]
+        c += 1
+    }
+}
+
+pub fn build_board_mesh(mut ibuf: [i32], mut fbuf: [f32], pattern: i32, variant: i32,
+                        size: i32, rule: i32, seed: i64, original: bool) -> i32 {
+    // Reset raw mesh counters and maps.
+    ibuf[RAW_P] = 0
+    ibuf[RAW_E] = 0
+    ibuf[RAW_C] = 0
+    ibuf[RAW_F] = 0
+    clear_map(mut ibuf, PMAP_VAL)
+    clear_map(mut ibuf, EMAP_VAL)
+
+    let side0: i32 = if original {
+        board_dim_original(pattern, size)
+    } else {
+        board_dim(pattern, size)
+    }
+    let side: i32 = if !original && pattern == 12 && variant == 0 {
+        board_size12_v0(size)
+    } else if !original && pattern == 12 && variant == 2 {
+        board_size12_v2(size)
+    } else {
+        side0
+    }
+
+    let use_finish: bool = pattern >= 9 || variant != 0
+    if use_finish {
+        shapes_build(mut ibuf, mut fbuf, pattern, variant, side, size)
+    } else if pattern == 0 {
+        let rows: i32 = if size >= 2 { side * 8 / 5 } else { side }
+        mesh_squares(mut ibuf, mut fbuf, side, rows, false)
+    } else if pattern == 1 {
+        mesh_hexes(mut ibuf, mut fbuf, side, 1)
+    } else if pattern == 2 {
+        mesh_hexes(mut ibuf, mut fbuf, side, 3)
+    } else if pattern == 3 {
+        let rows: i32 = if size >= 2 { side * 8 / 5 } else { side }
+        mesh_squares(mut ibuf, mut fbuf, side, rows, true)
+    } else if pattern == 4 {
+        mesh_triangles(mut ibuf, mut fbuf, side)
+    } else if pattern == 5 {
+        mesh_octagons(mut ibuf, mut fbuf, side)
+    } else if pattern == 6 {
+        let bands: i32 = if original {
+            if size == 0 { 2 } else if size == 1 { 4 } else if size == 2 { 8 } else { 16 }
+        } else {
+            board_ring_count(size)
+        }
+        mesh_ripple(mut ibuf, mut fbuf, side, bands)
+    } else if pattern == 7 {
+        mesh_clover(mut ibuf, mut fbuf, side)
+    } else {
+        mesh_hexes(mut ibuf, mut fbuf, side, 6)
+    }
+
+    if use_finish {
+        // Terminate raw cell offset table.
+        let rc: i32 = ibuf[RAW_C]
+        ibuf[CELL_OFF + rc.to_u64()] = ibuf[RAW_F]
+        mesh_finish(mut ibuf, mut fbuf, pattern, variant, side)
+    } else {
+        mesh_copy_raw(mut ibuf, mut fbuf)
+    }
+
+    let vcount: i32 = ibuf[RAW_P]
+    let ecount: i32 = ibuf[RAW_E]
+    let fcount: i32 = ibuf[RAW_C]
+    let flat_count: i32 = ibuf[RAW_F]
+    ibuf[H_V_COUNT] = vcount
+    ibuf[H_E_COUNT] = ecount
+    ibuf[H_F_COUNT] = fcount
+    ibuf[H_FACE_EDGES_LEN] = flat_count
+
+    // Bounding box over final points and shift to origin.
+    let left: f32 = 0.0f32
+    let top: f32 = 0.0f32
+    let right: f32 = 0.0f32
+    let bottom: f32 = 0.0f32
+    if vcount > 0 {
+        left = fbuf[FOFF_V_X]
+        top = fbuf[FOFF_V_Y]
+        right = left
+        bottom = top
+    }
+    let i: i32 = 0
+    while i < vcount {
+        let iu: u64 = i.to_u64()
+        let x: f32 = fbuf[FOFF_V_X + iu]
+        let y: f32 = fbuf[FOFF_V_Y + iu]
+        left = min_f32(left, x)
+        top = min_f32(top, y)
+        right = max_f32(right, x)
+        bottom = max_f32(bottom, y)
+        i += 1
+    }
+    let width: f32 = right - left
+    let height: f32 = bottom - top
+    let i: i32 = 0
+    while i < vcount {
+        let iu: u64 = i.to_u64()
+        fbuf[FOFF_V_X + iu] = fbuf[FOFF_V_X + iu] - left
+        fbuf[FOFF_V_Y + iu] = fbuf[FOFF_V_Y + iu] - top
+        i += 1
+    }
+    fbuf[FH_WIDTH] = width
+    fbuf[FH_HEIGHT] = height
+
+    // Degrees, edge lengths, shortest.
+    for i in 0..vcount.to_u64() {
+        ibuf[B_DEG + i] = 0
+    }
+    let shortest: f32 = 1.0e38f32
+    let e: i32 = 0
+    while e < ecount {
+        let eu: u64 = e.to_u64()
+        let u: i32 = ibuf[OFF_E_A + eu]
+        let w: i32 = ibuf[OFF_E_B + eu]
+        ibuf[B_DEG + u.to_u64()] = ibuf[B_DEG + u.to_u64()] + 1
+        ibuf[B_DEG + w.to_u64()] = ibuf[B_DEG + w.to_u64()] + 1
+        let dx: f32 = fbuf[FOFF_V_X + u.to_u64()] - fbuf[FOFF_V_X + w.to_u64()]
+        let dy: f32 = fbuf[FOFF_V_Y + u.to_u64()] - fbuf[FOFF_V_Y + w.to_u64()]
+        let len: f32 = dx.to_f64().hypot(dy.to_f64()).to_f32()
+        fbuf[LEN_BUF + eu] = len
+        shortest = min_f32(shortest, len)
+        e += 1
+    }
+    fbuf[FH_SHORTEST] = shortest
+    let median: f32 = select_median(mut fbuf, ecount)
+    fbuf[FH_TYPICAL] = min_f32(shortest * 1.65f32, median)
+
+    // Reverse-insertion incident lists.
+    let total: i32 = 0
+    let i: i32 = 0
+    while i < vcount {
+        ibuf[OFF_V_INC_OFF + i.to_u64()] = total
+        total += ibuf[B_DEG + i.to_u64()]
+        i += 1
+    }
+    ibuf[OFF_V_INC_OFF + vcount.to_u64()] = total
+    ibuf[H_INC_EDGES_LEN] = total
+    let i: i32 = 0
+    while i < vcount {
+        ibuf[B_FILL + i.to_u64()] = ibuf[OFF_V_INC_OFF + (i + 1).to_u64()]
+        i += 1
+    }
+    let e: i32 = 0
+    while e < ecount {
+        let eu: u64 = e.to_u64()
+        let u: i32 = ibuf[OFF_E_A + eu]
+        let w: i32 = ibuf[OFF_E_B + eu]
+        let fu: i32 = ibuf[B_FILL + u.to_u64()] - 1
+        ibuf[B_FILL + u.to_u64()] = fu
+        ibuf[OFF_V_INC_EDGES + fu.to_u64()] = e
+        let fw: i32 = ibuf[B_FILL + w.to_u64()] - 1
+        ibuf[B_FILL + w.to_u64()] = fw
+        ibuf[OFF_V_INC_EDGES + fw.to_u64()] = e
+        e += 1
+    }
+
+    // Face offsets, adjacency, clue/cx/cy/clearance, stars/start/solution.
+    let f: i32 = 0
+    while f < fcount {
+        let fu: u64 = f.to_u64()
+        ibuf[OFF_F_CLUE + fu] = 0
+        ibuf[OFF_F_CONFLICT + fu] = 0
+        ibuf[OFF_F_SATISFIED + fu] = 0
+        f += 1
+    }
+    ibuf[OFF_F_OFF + fcount.to_u64()] = flat_count
+    let e: i32 = 0
+    while e < ecount {
+        ibuf[OFF_E_F0 + e.to_u64()] = -1
+        ibuf[OFF_E_F1 + e.to_u64()] = -1
+        ibuf[OFF_E_START + e.to_u64()] = 0
+        ibuf[OFF_E_SOLUTION + e.to_u64()] = 0
+        ibuf[OFF_E_MARK + e.to_u64()] = 0
+        ibuf[OFF_E_BLOCKED + e.to_u64()] = 0
+        ibuf[OFF_E_TINT + e.to_u64()] = 0
+        ibuf[OFF_E_CLOSURE + e.to_u64()] = 0
+        e += 1
+    }
+    let i: i32 = 0
+    while i < vcount {
+        ibuf[OFF_V_STARS + i.to_u64()] = 0
+        ibuf[OFF_V_DEGREE + i.to_u64()] = 0
+        ibuf[OFF_V_STRANDED + i.to_u64()] = 0
+        i += 1
+    }
+    let f: i32 = 0
+    while f < fcount {
+        let fu: u64 = f.to_u64()
+        let off: i32 = ibuf[OFF_F_OFF + fu]
+        let len: i32 = ibuf[OFF_F_OFF + (f + 1).to_u64()] - off
+        let cx: f32 = 0.0f32
+        let cy: f32 = 0.0f32
+        let k: i32 = 0
+        while k < len {
+            let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+            let eu: u64 = e.to_u64()
+            let u: i32 = ibuf[OFF_E_A + eu]
+            let w: i32 = ibuf[OFF_E_B + eu]
+            let f0: i32 = ibuf[OFF_E_F0 + eu]
+            if f0 < 0 {
+                ibuf[OFF_E_F0 + eu] = f
+            } else {
+                ibuf[OFF_E_F1 + eu] = f
+            }
+            let div: f32 = (2 * len).to_f32()
+            cx = cx + (fbuf[FOFF_V_X + u.to_u64()] + fbuf[FOFF_V_X + w.to_u64()]) / div
+            cy = cy + (fbuf[FOFF_V_Y + u.to_u64()] + fbuf[FOFF_V_Y + w.to_u64()]) / div
+            k += 1
+        }
+        fbuf[FOFF_F_CX + fu] = cx
+        fbuf[FOFF_F_CY + fu] = cy
+        let clr: f32 = 1.0e38f32
+        let k: i32 = 0
+        while k < len {
+            let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+            let eu: u64 = e.to_u64()
+            let u: i32 = ibuf[OFF_E_A + eu]
+            let w: i32 = ibuf[OFF_E_B + eu]
+            let dx: f32 = fbuf[FOFF_V_X + w.to_u64()] - fbuf[FOFF_V_X + u.to_u64()]
+            let dy: f32 = fbuf[FOFF_V_Y + w.to_u64()] - fbuf[FOFF_V_Y + u.to_u64()]
+            let num: f32 = dx * (cy - fbuf[FOFF_V_Y + u.to_u64()]) -
+                dy * (cx - fbuf[FOFF_V_X + u.to_u64()])
+            let den: f32 = dx.to_f64().hypot(dy.to_f64()).to_f32()
+            let dist: f32 = num.abs() / den
+            clr = min_f32(clr, dist)
+            k += 1
+        }
+        fbuf[FOFF_F_CLEARANCE + fu] = clr
+        f += 1
+    }
+    0
+}
+
+// ── Board predicates & loop extraction ──────────────────────────────────────
+
+pub fn board_allows(clue: i32, low: i32, high: i32) -> bool {
+    if clue == CLUE_BLANK {
+        return true
+    }
+    if clue >= 0 {
+        return low <= clue && clue <= high
+    }
+    low != high || low % 2 == (if clue == CLUE_EVEN { 0 } else { 1 })
+}
+
+const LOOP_ROUTE: u64 = 557152
+
+pub fn board_loop_to(mut ibuf: [i32], marks_off: u64, out_off: u64) -> i32 {
+    let vcount: i32 = ibuf[H_V_COUNT]
+    let lines: i32 = 0
+    let first: i32 = -1
+    let v: i32 = 0
+    while v < vcount {
+        let vu: u64 = v.to_u64()
+        let start: u64 = ibuf[OFF_V_INC_OFF + vu].to_u64()
+        let end: u64 = ibuf[OFF_V_INC_OFF + (v + 1).to_u64()].to_u64()
+        let used: i32 = 0
+        let q: u64 = start
+        while q < end {
+            let e: i32 = ibuf[OFF_V_INC_EDGES + q]
+            if ibuf[marks_off + e.to_u64()] == MARK_LINE {
+                used += 1
+            }
+            q += 1
+        }
+        if used == 2 {
+            lines += 1
+            first = v
+        } else if used != 0 || ibuf[OFF_V_STARS + vu] != 0 {
+            return 0
+        }
+        v += 1
+    }
+    if first < 0 {
+        return 0
+    }
+    let total: i32 = lines + 1
+    let i: i32 = 0
+    while i < total {
+        ibuf[out_off + i.to_u64()] = 0
+        i += 1
+    }
+    ibuf[out_off] = first
+    let last: i32 = -1
+    let i: i32 = 0
+    while i < lines {
+        let cur: i32 = ibuf[out_off + i.to_u64()]
+        let start: u64 = ibuf[OFF_V_INC_OFF + cur.to_u64()].to_u64()
+        let end: u64 = ibuf[OFF_V_INC_OFF + (cur + 1).to_u64()].to_u64()
+        let q: u64 = start
+        while q < end {
+            let e: i32 = ibuf[OFF_V_INC_EDGES + q]
+            if ibuf[marks_off + e.to_u64()] == MARK_LINE && e != last {
+                let nxt: i32 = ibuf[OFF_E_A + e.to_u64()] + ibuf[OFF_E_B + e.to_u64()] - cur
+                ibuf[out_off + (i + 1).to_u64()] = nxt
+                last = e
+                q = end
+            } else {
+                q += 1
+            }
+        }
+        let nxt: i32 = ibuf[out_off + (i + 1).to_u64()]
+        if nxt == first && i + 1 < lines {
+            return 0
+        }
+        i += 1
+    }
+    if ibuf[out_off + lines.to_u64()] == first {
+        return total
+    }
+    0
+}
+
+pub fn board_loop_into(mut ibuf: [i32], marks_off: u64, mut out_route: [i32]) -> i32 {
+    let n: i32 = board_loop_to(mut ibuf, marks_off, LOOP_ROUTE)
+    if n <= 0 {
+        return 0
+    }
+    let i: i32 = 0
+    while i < n {
+        out_route[i.to_u64()] = ibuf[LOOP_ROUTE + i.to_u64()]
+        i += 1
+    }
+    n
+}
+
+fn board_loop_valid(ibuf: [i32], marks_off: u64) -> bool {
+    let vcount: i32 = ibuf[H_V_COUNT]
+    let lines: i32 = 0
+    let first: i32 = -1
+    let v: i32 = 0
+    while v < vcount {
+        let vu: u64 = v.to_u64()
+        let start: u64 = ibuf[OFF_V_INC_OFF + vu].to_u64()
+        let end: u64 = ibuf[OFF_V_INC_OFF + (v + 1).to_u64()].to_u64()
+        let used: i32 = 0
+        let q: u64 = start
+        while q < end {
+            let e: i32 = ibuf[OFF_V_INC_EDGES + q]
+            if ibuf[marks_off + e.to_u64()] == MARK_LINE {
+                used += 1
+            }
+            q += 1
+        }
+        if used == 2 {
+            lines += 1
+            first = v
+        } else if used != 0 || ibuf[OFF_V_STARS + vu] != 0 {
+            return false
+        }
+        v += 1
+    }
+    if first < 0 {
+        return false
+    }
+    let cur: i32 = first
+    let last: i32 = -1
+    let i: i32 = 0
+    while i < lines {
+        let start: u64 = ibuf[OFF_V_INC_OFF + cur.to_u64()].to_u64()
+        let end: u64 = ibuf[OFF_V_INC_OFF + (cur + 1).to_u64()].to_u64()
+        let nxt: i32 = -1
+        let found: bool = false
+        let q: u64 = start
+        while q < end {
+            let e: i32 = ibuf[OFF_V_INC_EDGES + q]
+            if ibuf[marks_off + e.to_u64()] == MARK_LINE && e != last {
+                nxt = ibuf[OFF_E_A + e.to_u64()] + ibuf[OFF_E_B + e.to_u64()] - cur
+                last = e
+                found = true
+                q = end
+            } else {
+                q += 1
+            }
+        }
+        if !found {
+            return false
+        }
+        if nxt == first && i + 1 < lines {
+            return false
+        }
+        cur = nxt
+        i += 1
+    }
+    cur == first
+}
+
+pub fn board_solved(ibuf: [i32], marks_off: u64) -> bool {
+    let fcount: i32 = ibuf[H_F_COUNT]
+    let f: i32 = 0
+    while f < fcount {
+        let off: i32 = ibuf[OFF_F_OFF + f.to_u64()]
+        let len: i32 = ibuf[OFF_F_OFF + (f + 1).to_u64()] - off
+        let n: i32 = 0
+        let k: i32 = 0
+        while k < len {
+            let e: i32 = ibuf[OFF_F_EDGES + (off + k).to_u64()]
+            if ibuf[marks_off + e.to_u64()] == MARK_LINE {
+                n += 1
+            }
+            k += 1
+        }
+        if !board_allows(ibuf[OFF_F_CLUE + f.to_u64()], n, n) {
+            return false
+        }
+        f += 1
+    }
+    board_loop_valid(ibuf, marks_off)
+}

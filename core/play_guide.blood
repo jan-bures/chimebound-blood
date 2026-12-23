@@ -1,0 +1,1004 @@
+namespace chimebound
+
+// Play, Guide and EdgePicker: exact port of Play.java, Guide.java and EdgePicker.java.
+// Zero unsafe, zero host imports, zero mutable globals.
+
+const PG_RADIUS: f64 = 10.0
+const PG_MAX_FRAMES: i32 = 256
+
+// Compact history frames live in OFF_HIST_UNDO_DATA / OFF_HIST_REDO_DATA:
+//   [0] frame size in words, [1] delta count, [2] closure count,
+//   [3 .. 3+n_delta] packed (edge << 2 | (mark + 1)),
+//   [.. + n_closures] closure edge indices, [size - 1] repeated frame size.
+
+fn pg_pack_delta(edge: i32, mark: i32) -> i32 {
+    (edge << 2) | (mark + 1)
+}
+
+fn pg_delta_edge(packed: i32) -> i32 {
+    packed >> 2
+}
+
+fn pg_delta_mark(packed: i32) -> i32 {
+    (packed & 3) - 1
+}
+
+fn pg_milestone_for(p: f32) -> i32 {
+    if p >= 0.75f32 {
+        3
+    } else if p >= 0.50f32 {
+        2
+    } else if p >= 0.25f32 {
+        1
+    } else {
+        0
+    }
+}
+
+fn pg_count_lines_incident(ibuf: [i32], marks_off: u64, v: u64) -> i32 {
+    let s: u64 = ibuf[OFF_V_INC_OFF + v].to_u64()
+    let e: u64 = ibuf[OFF_V_INC_OFF + v + 1u64].to_u64()
+    let n: i32 = 0
+    for k in s..e {
+        let edge: u64 = ibuf[OFF_V_INC_EDGES + k].to_u64()
+        if ibuf[marks_off + edge] == MARK_LINE {
+            n += 1
+        }
+    }
+    n
+}
+
+// Guide.update(marks) for marks stored at marks_off inside ibuf.
+fn pg_guide_update_at(mut ibuf: [i32], mut fbuf: [f32], marks_off: u64) {
+    let E: u64 = ibuf[H_E_COUNT].to_u64()
+    let V: u64 = ibuf[H_V_COUNT].to_u64()
+    let F: u64 = ibuf[H_F_COUNT].to_u64()
+
+    let component: [i32; 8192] = [0; 8192]
+    let queue: [i32; 8192] = [0; 8192]
+    let tint: [i32; 8192] = [0; 8192]
+    let available: [i32; 8192] = [0; 8192]
+    let votes: [i32; 6] = [0; 6]
+    let usage: [i32; 6] = [0; 6]
+
+    // Recover the previous vertex tints from the previous update's edge tints.
+    for v in 0..V {
+        let tv: i32 = -1
+        let found: bool = false
+        let is: u64 = ibuf[OFF_V_INC_OFF + v].to_u64()
+        let ie: u64 = ibuf[OFF_V_INC_OFF + v + 1u64].to_u64()
+        for k in is..ie {
+            let e: u64 = ibuf[OFF_V_INC_EDGES + k].to_u64()
+            if ibuf[OFF_E_A + e].to_u64() == v {
+                tv = ibuf[OFF_E_TINT + e]
+                found = true
+                break
+            }
+        }
+        if !found && is < ie {
+            let e: u64 = ibuf[OFF_V_INC_EDGES + is].to_u64()
+            tv = ibuf[OFF_E_TINT + e]
+        }
+        tint[v] = tv
+    }
+
+    for v in 0..V {
+        let d: i32 = pg_count_lines_incident(ibuf, marks_off, v)
+        ibuf[OFF_V_DEGREE + v] = d
+        if d == 0 {
+            tint[v] = -1
+        }
+    }
+
+    let paths: i32 = 0
+    for v in 0..V {
+        if ibuf[OFF_V_DEGREE + v] > 0 && component[v] == 0 {
+            paths += 1
+            let id: i32 = paths
+            for k in 0..6u64 {
+                votes[k] = 0
+            }
+            let head: u64 = 0
+            let tail: u64 = 0
+            component[v] = id
+            queue[tail] = v.to_i32()
+            tail += 1
+            while head < tail {
+                let cur: u64 = queue[head].to_u64()
+                head += 1
+                let tv: i32 = tint[cur]
+                if tv >= 0 {
+                    votes[tv.to_u64()] += 1
+                }
+                let is: u64 = ibuf[OFF_V_INC_OFF + cur].to_u64()
+                let ie: u64 = ibuf[OFF_V_INC_OFF + cur + 1u64].to_u64()
+                for k in is..ie {
+                    let edge: u64 = ibuf[OFF_V_INC_EDGES + k].to_u64()
+                    if ibuf[marks_off + edge] == MARK_LINE {
+                        let other: u64 = (ibuf[OFF_E_A + edge] + ibuf[OFF_E_B + edge] - cur.to_i32()).to_u64()
+                        if component[other] == 0 {
+                            component[other] = id
+                            queue[tail] = other.to_i32()
+                            tail += 1
+                        }
+                    }
+                }
+            }
+            let best: u64 = 0
+            for i in 1..6u64 {
+                if usage[i] < usage[best] || (usage[i] == usage[best] && votes[i] > votes[best]) {
+                    best = i
+                }
+            }
+            usage[best] += 1
+            for i in 0..tail {
+                tint[queue[i].to_u64()] = best.to_i32()
+            }
+        }
+    }
+    ibuf[H_PATH_COUNT] = paths
+
+    for e in 0..E {
+        let a: u64 = ibuf[OFF_E_A + e].to_u64()
+        let b: u64 = ibuf[OFF_E_B + e].to_u64()
+        let m: i32 = ibuf[marks_off + e]
+        let blk: i32 = 0
+        if m == MARK_CROSS {
+            blk = 1
+        }
+        if m != MARK_EMPTY {
+            ibuf[OFF_E_BLOCKED + e] = blk
+            continue
+        }
+        if ibuf[OFF_V_DEGREE + a] >= 2 || ibuf[OFF_V_DEGREE + b] >= 2 {
+            blk = 1
+        } else if component[a] != 0 && component[a] == component[b] {
+            if paths > 1 {
+                blk = 1
+            } else {
+                ibuf[marks_off + e] = MARK_LINE
+                let solved: bool = board_solved(ibuf, marks_off)
+                ibuf[marks_off + e] = MARK_EMPTY
+                if solved {
+                    blk = 0
+                } else {
+                    blk = 1
+                }
+            }
+        }
+        ibuf[OFF_E_BLOCKED + e] = blk
+    }
+
+    for f in 0..F {
+        let clue: i32 = ibuf[OFF_F_CLUE + f]
+        if clue == CLUE_BLANK {
+            continue
+        }
+        let fs: u64 = ibuf[OFF_F_OFF + f].to_u64()
+        let fe: u64 = ibuf[OFF_F_OFF + f + 1u64].to_u64()
+        let n: i32 = 0
+        let free: i32 = 0
+        for k in fs..fe {
+            let edge: u64 = ibuf[OFF_F_EDGES + k].to_u64()
+            let m: i32 = ibuf[marks_off + edge]
+            if m == MARK_LINE {
+                n += 1
+            } else if m == MARK_EMPTY {
+                free += 1
+            }
+        }
+        if free > 0 && !board_allows(clue, n + 1, n + free) && board_allows(clue, n, n) {
+            for k in fs..fe {
+                let edge: u64 = ibuf[OFF_F_EDGES + k].to_u64()
+                if ibuf[marks_off + edge] == MARK_EMPTY {
+                    ibuf[OFF_E_BLOCKED + edge] = 1
+                }
+            }
+        }
+    }
+
+    let head: u64 = 0
+    let tail: u64 = 0
+    for v in 0..V {
+        let choices: i32 = 0
+        let is: u64 = ibuf[OFF_V_INC_OFF + v].to_u64()
+        let ie: u64 = ibuf[OFF_V_INC_OFF + v + 1u64].to_u64()
+        for k in is..ie {
+            let edge: u64 = ibuf[OFF_V_INC_EDGES + k].to_u64()
+            if ibuf[marks_off + edge] == MARK_EMPTY && ibuf[OFF_E_BLOCKED + edge] == 0 {
+                choices += 1
+            }
+        }
+        available[v] = choices
+        if choices == 1 && ibuf[OFF_V_DEGREE + v] == 0 {
+            queue[tail] = v.to_i32()
+            tail += 1
+        }
+    }
+    while head < tail {
+        let v: u64 = queue[head].to_u64()
+        head += 1
+        let is: u64 = ibuf[OFF_V_INC_OFF + v].to_u64()
+        let ie: u64 = ibuf[OFF_V_INC_OFF + v + 1u64].to_u64()
+        for k in is..ie {
+            let edge: u64 = ibuf[OFF_V_INC_EDGES + k].to_u64()
+            if ibuf[marks_off + edge] == MARK_EMPTY && ibuf[OFF_E_BLOCKED + edge] == 0 {
+                ibuf[OFF_E_BLOCKED + edge] = 1
+                available[v] -= 1
+                let other: u64 = (ibuf[OFF_E_A + edge] + ibuf[OFF_E_B + edge] - v.to_i32()).to_u64()
+                available[other] -= 1
+                if available[other] == 1 && ibuf[OFF_V_DEGREE + other] == 0 {
+                    queue[tail] = other.to_i32()
+                    tail += 1
+                }
+            }
+        }
+    }
+
+    let clued: i32 = 0
+    let satisfied: i32 = 0
+    for f in 0..F {
+        let clue: i32 = ibuf[OFF_F_CLUE + f]
+        let fs: u64 = ibuf[OFF_F_OFF + f].to_u64()
+        let fe: u64 = ibuf[OFF_F_OFF + f + 1u64].to_u64()
+        let n: i32 = 0
+        let free: i32 = 0
+        for k in fs..fe {
+            let edge: u64 = ibuf[OFF_F_EDGES + k].to_u64()
+            let m: i32 = ibuf[marks_off + edge]
+            if m == MARK_LINE {
+                n += 1
+            } else if ibuf[OFF_E_BLOCKED + edge] == 0 {
+                free += 1
+            }
+        }
+        let bad: bool = !board_allows(clue, n, n + free)
+        ibuf[OFF_F_CONFLICT + f] = if bad { 1 } else { 0 }
+        let sat: i32 = 0
+        if clue != CLUE_BLANK && clue != 0 {
+            clued += 1
+            if !bad && board_allows(clue, n, n) && n > 0 {
+                satisfied += 1
+                sat = 1
+            }
+        }
+        ibuf[OFF_F_SATISFIED + f] = sat
+    }
+
+    let visited: i32 = 0
+    let total_stars: i32 = 0
+    for v in 0..V {
+        if ibuf[OFF_V_STARS + v] != 0 {
+            total_stars += 1
+            if ibuf[OFF_V_DEGREE + v] == 2 {
+                visited += 1
+            }
+        }
+    }
+    ibuf[H_FIREFLIES_TOTAL] = total_stars
+    ibuf[H_FIREFLIES_LIT] = visited
+    let total: i32 = clued + total_stars
+    let prog: f32 = if total > 0 {
+        let p: f32 = (satisfied + visited).to_f32() / total.to_f32()
+        if p < 1.0f32 { p } else { 1.0f32 }
+    } else {
+        0.0f32
+    }
+    fbuf[FH_PROGRESS] = prog
+
+    for v in 0..V {
+        let d: i32 = ibuf[OFF_V_DEGREE + v]
+        let av: i32 = available[v]
+        let star: bool = ibuf[OFF_V_STARS + v] != 0
+        let st: bool = d > 2 || ((d > 0 || star) && d + av < 2)
+        ibuf[OFF_V_STRANDED + v] = if st { 1 } else { 0 }
+    }
+
+    for e in 0..E {
+        let a: u64 = ibuf[OFF_E_A + e].to_u64()
+        ibuf[OFF_E_TINT + e] = tint[a]
+    }
+}
+
+pub fn guide_update(mut ibuf: [i32], mut fbuf: [f32]) {
+    pg_guide_update_at(mut ibuf, mut fbuf, OFF_E_MARK)
+}
+
+fn pg_drop_oldest(mut ibuf: [i32], data_off: u64, top_hdr: u64, len_hdr: u64) {
+    let top: i32 = ibuf[top_hdr]
+    if top <= 0 {
+        ibuf[top_hdr] = 0
+        ibuf[len_hdr] = 0
+        return
+    }
+    let sz: i32 = ibuf[data_off]
+    if sz <= 0 || sz > top {
+        ibuf[top_hdr] = 0
+        ibuf[len_hdr] = 0
+        return
+    }
+    let szu: u64 = sz.to_u64()
+    let remain: u64 = (top - sz).to_u64()
+    for i in 0..remain {
+        ibuf[data_off + i] = ibuf[data_off + szu + i]
+    }
+    ibuf[top_hdr] = top - sz
+    ibuf[len_hdr] -= 1
+}
+
+fn pg_ensure_space(mut ibuf: [i32], data_off: u64, top_hdr: u64, len_hdr: u64, need: i32) {
+    let cap: i32 = MAX_HIST_WORDS.to_i32()
+    while ibuf[len_hdr] >= PG_MAX_FRAMES || ibuf[top_hdr] + need > cap {
+        if ibuf[len_hdr] <= 0 {
+            break
+        }
+        pg_drop_oldest(mut ibuf, data_off, top_hdr, len_hdr)
+    }
+}
+
+fn pg_push_commit_frame(mut ibuf: [i32], data_off: u64, top_hdr: u64, len_hdr: u64, target_off: u64, current_off: u64) {
+    let E: u64 = ibuf[H_E_COUNT].to_u64()
+    let n: i32 = 0
+    let nc: i32 = 0
+    for e in 0..E {
+        if ibuf[target_off + e] != ibuf[current_off + e] {
+            n += 1
+        }
+        if ibuf[OFF_E_CLOSURE + e] != 0 {
+            nc += 1
+        }
+    }
+    let need: i32 = 4 + n + nc
+    pg_ensure_space(mut ibuf, data_off, top_hdr, len_hdr, need)
+    let top: i32 = ibuf[top_hdr]
+    if top + need > MAX_HIST_WORDS.to_i32() {
+        return
+    }
+    let base: u64 = data_off + top.to_u64()
+    ibuf[base] = need
+    ibuf[base + 1u64] = n
+    ibuf[base + 2u64] = nc
+    let idx: u64 = base + 3u64
+    for e in 0..E {
+        if ibuf[target_off + e] != ibuf[current_off + e] {
+            ibuf[idx] = pg_pack_delta(e.to_i32(), ibuf[target_off + e])
+            idx += 1
+        }
+    }
+    for e in 0..E {
+        if ibuf[OFF_E_CLOSURE + e] != 0 {
+            ibuf[idx] = e.to_i32()
+            idx += 1
+        }
+    }
+    ibuf[base + need.to_u64() - 1u64] = need
+    ibuf[top_hdr] = top + need
+    ibuf[len_hdr] += 1
+}
+
+fn pg_push_travel_frame(mut ibuf: [i32], data_off: u64, top_hdr: u64, len_hdr: u64, frame_base: u64) {
+    let E: u64 = ibuf[H_E_COUNT].to_u64()
+    let n: i32 = ibuf[frame_base + 1u64]
+    let nc: i32 = 0
+    for e in 0..E {
+        if ibuf[OFF_E_CLOSURE + e] != 0 {
+            nc += 1
+        }
+    }
+    let need: i32 = 4 + n + nc
+    pg_ensure_space(mut ibuf, data_off, top_hdr, len_hdr, need)
+    let top: i32 = ibuf[top_hdr]
+    if top + need > MAX_HIST_WORDS.to_i32() {
+        return
+    }
+    let base: u64 = data_off + top.to_u64()
+    ibuf[base] = need
+    ibuf[base + 1u64] = n
+    ibuf[base + 2u64] = nc
+    let idx: u64 = base + 3u64
+    for i in 0..n.to_u64() {
+        let packed: i32 = ibuf[frame_base + 3u64 + i]
+        let e: u64 = pg_delta_edge(packed).to_u64()
+        ibuf[idx] = pg_pack_delta(e.to_i32(), ibuf[OFF_E_MARK + e])
+        idx += 1
+    }
+    for e in 0..E {
+        if ibuf[OFF_E_CLOSURE + e] != 0 {
+            ibuf[idx] = e.to_i32()
+            idx += 1
+        }
+    }
+    ibuf[base + need.to_u64() - 1u64] = need
+    ibuf[top_hdr] = top + need
+    ibuf[len_hdr] += 1
+}
+
+fn pg_apply_frame(mut ibuf: [i32], frame_base: u64) {
+    let E: u64 = ibuf[H_E_COUNT].to_u64()
+    let n: i32 = ibuf[frame_base + 1u64]
+    let nc: i32 = ibuf[frame_base + 2u64]
+    for i in 0..n.to_u64() {
+        let packed: i32 = ibuf[frame_base + 3u64 + i]
+        let e: u64 = pg_delta_edge(packed).to_u64()
+        ibuf[OFF_E_MARK + e] = pg_delta_mark(packed)
+    }
+    for e in 0..E {
+        ibuf[OFF_E_CLOSURE + e] = 0
+    }
+    let cbase: u64 = frame_base + 3u64 + n.to_u64()
+    for i in 0..nc.to_u64() {
+        let ce: i32 = ibuf[cbase + i]
+        if ce >= 0 && ce.to_u64() < E {
+            ibuf[OFF_E_CLOSURE + ce.to_u64()] = 1
+        }
+    }
+    ibuf[H_CLOSURES_COUNT] = nc
+}
+
+fn pg_set_win(mut ibuf: [i32], marks_off: u64) -> bool {
+    if board_solved(ibuf, marks_off) {
+        let route: [i32; 8193] = [0; 8193]
+        let n: i32 = board_loop_into(mut ibuf, marks_off, mut route)
+        if n > 0 {
+            for i in 0..n.to_u64() {
+                ibuf[OFF_WIN_ROUTE + i] = route[i]
+            }
+            ibuf[H_WIN_ROUTE_LEN] = n
+            return true
+        }
+    }
+    ibuf[H_WIN_ROUTE_LEN] = 0
+    false
+}
+
+fn pg_closures(mut ibuf: [i32], marks_off: u64, before_off: u64, earlier: [u32]) {
+    let E: u64 = ibuf[H_E_COUNT].to_u64()
+    let V: u64 = ibuf[H_V_COUNT].to_u64()
+    let parent: [i32; 8192] = [0; 8192]
+    for v in 0..V {
+        parent[v] = v.to_i32()
+    }
+    for e in 0..E {
+        ibuf[OFF_E_CLOSURE + e] = 0
+    }
+    let count: i32 = 0
+    for pass in 0..4u64 {
+        for e in 0..E {
+            if ibuf[marks_off + e] != MARK_LINE {
+                continue
+            }
+            let order: u64 = if ibuf[OFF_E_START + e] == MARK_LINE {
+                0u64
+            } else if ibuf[before_off + e] != MARK_LINE {
+                3u64
+            } else if (earlier[(e >> 5u64)] & (1u32 << (e & 31u64).to_u32())) != 0u32 {
+                2u64
+            } else {
+                1u64
+            }
+            if order != pass {
+                continue
+            }
+            let a: i32 = ibuf[OFF_E_A + e]
+            let b: i32 = ibuf[OFF_E_B + e]
+            let u: i32 = a
+            while parent[u.to_u64()] != u {
+                let pu: i32 = parent[u.to_u64()]
+                parent[u.to_u64()] = parent[pu.to_u64()]
+                u = parent[u.to_u64()]
+            }
+            let v: i32 = b
+            while parent[v.to_u64()] != v {
+                let pv: i32 = parent[v.to_u64()]
+                parent[v.to_u64()] = parent[pv.to_u64()]
+                v = parent[v.to_u64()]
+            }
+            if u != v {
+                parent[u.to_u64()] = v
+            } else if pass != 0 {
+                ibuf[OFF_E_CLOSURE + e] = 1
+                count += 1
+            }
+        }
+    }
+    ibuf[H_CLOSURES_COUNT] = count
+}
+
+fn pg_commit(mut ibuf: [i32], mut fbuf: [f32], prev_off: u64) -> i32 {
+    let E: u64 = ibuf[H_E_COUNT].to_u64()
+    let V: u64 = ibuf[H_V_COUNT].to_u64()
+    let F: u64 = ibuf[H_F_COUNT].to_u64()
+
+    let earlier: [u32; 512] = [0u32; 512]
+    for e in 0..E {
+        if ibuf[OFF_E_CLOSURE + e] != 0 {
+            let w: u64 = e >> 5u64
+            earlier[w] = earlier[w] | (1u32 << (e & 31u64).to_u32())
+        }
+    }
+
+    pg_guide_update_at(mut ibuf, mut fbuf, prev_off)
+    let prev_paths: i32 = ibuf[H_PATH_COUNT]
+    let prev_lines: i32 = 0
+    let cur_lines: i32 = 0
+    for e in 0..E {
+        if ibuf[prev_off + e] == MARK_LINE {
+            prev_lines += 1
+        }
+        if ibuf[OFF_E_MARK + e] == MARK_LINE {
+            cur_lines += 1
+        }
+    }
+    let fireflies_total: i32 = ibuf[H_FIREFLIES_TOTAL]
+    let prev_lit: [u32; 256] = [0u32; 256]
+    if fireflies_total > 0 {
+        for v in 0..V {
+            if ibuf[OFF_V_STARS + v] != 0 && ibuf[OFF_V_DEGREE + v] == 2 {
+                let w: u64 = v >> 5u64
+                prev_lit[w] = prev_lit[w] | (1u32 << (v & 31u64).to_u32())
+            }
+        }
+    }
+
+    ibuf[H_REDO_LEN] = 0
+    ibuf[H_HIST_REDO_TOP] = 0
+    pg_push_commit_frame(mut ibuf, OFF_HIST_UNDO_DATA, H_HIST_UNDO_TOP, H_UNDO_LEN, prev_off, OFF_E_MARK)
+    ibuf[H_MOVES] += 1
+
+    let solved: bool = pg_set_win(mut ibuf, OFF_E_MARK)
+    if solved {
+        for e in 0..E {
+            ibuf[OFF_E_CLOSURE + e] = 0
+        }
+        ibuf[H_CLOSURES_COUNT] = 0
+    } else {
+        pg_closures(mut ibuf, OFF_E_MARK, prev_off, earlier)
+    }
+
+    pg_guide_update_at(mut ibuf, mut fbuf, OFF_E_MARK)
+
+    let merged: bool = !solved && cur_lines > prev_lines && ibuf[H_PATH_COUNT] < prev_paths
+    let ff_v: i32 = -1
+    if fireflies_total > 0 {
+        for v in 0..V {
+            if ibuf[OFF_V_STARS + v] != 0 && ibuf[OFF_V_DEGREE + v] == 2 {
+                let bit: bool = (prev_lit[v >> 5u64] & (1u32 << (v & 31u64).to_u32())) != 0u32
+                if !bit {
+                    ff_v = v.to_i32()
+                    break
+                }
+            }
+        }
+    }
+
+    let has_conflict: bool = ibuf[H_CLOSURES_COUNT] > 0
+    if !has_conflict && cur_lines > prev_lines {
+        for e in 0..E {
+            if ibuf[OFF_E_MARK + e] == MARK_LINE && ibuf[prev_off + e] != MARK_LINE {
+                let a: u64 = ibuf[OFF_E_A + e].to_u64()
+                let b: u64 = ibuf[OFF_E_B + e].to_u64()
+                if ibuf[OFF_V_STRANDED + a] != 0 || ibuf[OFF_V_STRANDED + b] != 0 {
+                    has_conflict = true
+                    break
+                }
+            }
+        }
+        if !has_conflict {
+            for f in 0..F {
+                if ibuf[OFF_F_CONFLICT + f] != 0 {
+                    let fs: u64 = ibuf[OFF_F_OFF + f].to_u64()
+                    let fe: u64 = ibuf[OFF_F_OFF + f + 1u64].to_u64()
+                    for k in fs..fe {
+                        let e: u64 = ibuf[OFF_F_EDGES + k].to_u64()
+                        if ibuf[OFF_E_MARK + e] == MARK_LINE && ibuf[prev_off + e] != MARK_LINE {
+                            has_conflict = true
+                            break
+                        }
+                    }
+                    if has_conflict {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let conflict: bool = !solved && has_conflict
+    let tier: i32 = pg_milestone_for(fbuf[FH_PROGRESS])
+    let peak: i32 = ibuf[H_PEAK_TIER]
+    let milestone: bool = !solved && tier > peak
+    if tier > peak {
+        ibuf[H_PEAK_TIER] = tier
+    }
+
+    let flags: i32 = FLAG_CHANGED
+    if solved {
+        flags |= FLAG_WON
+    }
+    if merged {
+        flags |= FLAG_MERGED
+    }
+    if conflict {
+        flags |= FLAG_CONFLICT
+    }
+    if milestone {
+        flags |= FLAG_MILESTONE
+    }
+    if ff_v >= 0 {
+        flags |= FLAG_FIREFLY_LIT
+    }
+    ibuf[H_LAST_FLAGS] = flags
+    ibuf[H_LAST_FIREFLY_V] = ff_v
+    flags
+}
+
+fn pg_travel(mut ibuf: [i32], mut fbuf: [f32], forward: bool) -> i32 {
+    let from_data: u64 = if forward { OFF_HIST_REDO_DATA } else { OFF_HIST_UNDO_DATA }
+    let to_data: u64 = if forward { OFF_HIST_UNDO_DATA } else { OFF_HIST_REDO_DATA }
+    let from_top_hdr: u64 = if forward { H_HIST_REDO_TOP } else { H_HIST_UNDO_TOP }
+    let from_len_hdr: u64 = if forward { H_REDO_LEN } else { H_UNDO_LEN }
+    let to_top_hdr: u64 = if forward { H_HIST_UNDO_TOP } else { H_HIST_REDO_TOP }
+    let to_len_hdr: u64 = if forward { H_UNDO_LEN } else { H_REDO_LEN }
+    if ibuf[from_len_hdr] <= 0 {
+        return 0
+    }
+    let from_top: i32 = ibuf[from_top_hdr]
+    if from_top <= 0 {
+        ibuf[from_len_hdr] = 0
+        return 0
+    }
+    let sz: i32 = ibuf[from_data + from_top.to_u64() - 1u64]
+    if sz <= 0 || sz > from_top {
+        ibuf[from_top_hdr] = 0
+        ibuf[from_len_hdr] = 0
+        return 0
+    }
+    let frame_base: u64 = from_data + (from_top - sz).to_u64()
+    pg_push_travel_frame(mut ibuf, to_data, to_top_hdr, to_len_hdr, frame_base)
+    pg_apply_frame(mut ibuf, frame_base)
+    ibuf[from_top_hdr] = from_top - sz
+    ibuf[from_len_hdr] -= 1
+    let solved: bool = pg_set_win(mut ibuf, OFF_E_MARK)
+    pg_guide_update_at(mut ibuf, mut fbuf, OFF_E_MARK)
+    let flags: i32 = FLAG_CHANGED
+    if solved {
+        flags |= FLAG_WON
+    }
+    ibuf[H_LAST_FLAGS] = flags
+    ibuf[H_LAST_FIREFLY_V] = -1
+    flags
+}
+
+pub fn play_init(mut ibuf: [i32], mut fbuf: [f32], opening: bool) {
+    let E: u64 = ibuf[H_E_COUNT].to_u64()
+    for e in 0..E {
+        ibuf[OFF_E_MARK + e] = ibuf[OFF_E_START + e]
+    }
+    if opening {
+        for e in 0..E {
+            let a: u64 = ibuf[OFF_E_A + e].to_u64()
+            let b: u64 = ibuf[OFF_E_B + e].to_u64()
+            let mx: f32 = (fbuf[FOFF_V_X + a] + fbuf[FOFF_V_X + b]) / 2.0f32
+            let my: f32 = (fbuf[FOFF_V_Y + a] + fbuf[FOFF_V_Y + b]) / 2.0f32
+            if mx <= 3.0f32 && my <= 3.0f32 && (mx <= 2.0f32 || my == 0.0f32) {
+                ibuf[OFF_E_MARK + e] = ibuf[OFF_E_SOLUTION + e]
+            }
+        }
+    }
+    for e in 0..E {
+        ibuf[OFF_E_CLOSURE + e] = 0
+        ibuf[OFF_E_TINT + e] = -1
+    }
+    ibuf[H_CLOSURES_COUNT] = 0
+    ibuf[H_WIN_ROUTE_LEN] = 0
+    ibuf[H_MOVES] = 0
+    ibuf[H_HINTS] = 0
+    ibuf[H_UNDO_LEN] = 0
+    ibuf[H_REDO_LEN] = 0
+    ibuf[H_HIST_UNDO_TOP] = 0
+    ibuf[H_HIST_REDO_TOP] = 0
+    ibuf[H_LAST_FLAGS] = 0
+    ibuf[H_LAST_FIREFLY_V] = -1
+    guide_update(mut ibuf, mut fbuf)
+    ibuf[H_PEAK_TIER] = pg_milestone_for(fbuf[FH_PROGRESS])
+}
+
+pub fn play_next_mark(ibuf: [i32], edge: i32) -> i32 {
+    let E: i32 = ibuf[H_E_COUNT]
+    if edge < 0 || edge >= E {
+        return MARK_EMPTY
+    }
+    let eu: u64 = edge.to_u64()
+    let start: i32 = ibuf[OFF_E_START + eu]
+    if start != MARK_EMPTY {
+        return start
+    }
+    let m: i32 = ibuf[OFF_E_MARK + eu]
+    if m == MARK_EMPTY {
+        MARK_LINE
+    } else if m == MARK_LINE {
+        MARK_CROSS
+    } else {
+        MARK_EMPTY
+    }
+}
+
+pub fn play_apply_edge(mut ibuf: [i32], mut fbuf: [f32], edge: i32, mode: i32) -> i32 {
+    let E: i32 = ibuf[H_E_COUNT]
+    if edge < 0 || edge >= E {
+        ibuf[H_LAST_FLAGS] = 0
+        ibuf[H_LAST_FIREFLY_V] = -1
+        return 0
+    }
+    let eu: u64 = edge.to_u64()
+    if ibuf[OFF_E_START + eu] != MARK_EMPTY {
+        ibuf[H_LAST_FLAGS] = 0
+        ibuf[H_LAST_FIREFLY_V] = -1
+        return 0
+    }
+    let old: i32 = ibuf[OFF_E_MARK + eu]
+    let new_mark: i32 = if mode == 0 {
+        play_next_mark(ibuf, edge)
+    } else if mode == 1 {
+        if old == MARK_CROSS { MARK_EMPTY } else { MARK_CROSS }
+    } else if mode == 2 {
+        MARK_LINE
+    } else if mode == 3 {
+        MARK_CROSS
+    } else if mode == 4 {
+        MARK_EMPTY
+    } else {
+        ibuf[H_LAST_FLAGS] = 0
+        ibuf[H_LAST_FIREFLY_V] = -1
+        return 0
+    }
+    if new_mark == old {
+        ibuf[H_LAST_FLAGS] = 0
+        ibuf[H_LAST_FIREFLY_V] = -1
+        return 0
+    }
+    ibuf[H_REDO_LEN] = 0
+    ibuf[H_HIST_REDO_TOP] = 0
+    let Eu: u64 = E.to_u64()
+    for e in 0..Eu {
+        ibuf[OFF_HIST_REDO_DATA + e] = ibuf[OFF_E_MARK + e]
+    }
+    ibuf[OFF_E_MARK + eu] = new_mark
+    pg_commit(mut ibuf, mut fbuf, OFF_HIST_REDO_DATA)
+}
+
+pub fn play_undo(mut ibuf: [i32], mut fbuf: [f32]) -> i32 {
+    pg_travel(mut ibuf, mut fbuf, false)
+}
+
+pub fn play_redo(mut ibuf: [i32], mut fbuf: [f32]) -> i32 {
+    pg_travel(mut ibuf, mut fbuf, true)
+}
+
+pub fn play_clear(mut ibuf: [i32], mut fbuf: [f32]) -> i32 {
+    let E: i32 = ibuf[H_E_COUNT]
+    let Eu: u64 = E.to_u64()
+    let changed: bool = for e in 0..Eu {
+        if ibuf[OFF_E_MARK + e] != ibuf[OFF_E_START + e] {
+            break true
+        }
+    } else {
+        false
+    }
+    if !changed {
+        ibuf[H_LAST_FLAGS] = 0
+        ibuf[H_LAST_FIREFLY_V] = -1
+        return 0
+    }
+    ibuf[H_REDO_LEN] = 0
+    ibuf[H_HIST_REDO_TOP] = 0
+    for e in 0..Eu {
+        ibuf[OFF_HIST_REDO_DATA + e] = ibuf[OFF_E_MARK + e]
+    }
+    for e in 0..Eu {
+        ibuf[OFF_E_MARK + e] = ibuf[OFF_E_START + e]
+    }
+    pg_commit(mut ibuf, mut fbuf, OFF_HIST_REDO_DATA)
+}
+
+pub fn play_hint(ibuf: [i32]) -> i32 {
+    let E: u64 = ibuf[H_E_COUNT].to_u64()
+    let best: i32 = -1
+    let score: i32 = -1
+    for e in 0..E {
+        let m: i32 = ibuf[OFF_E_MARK + e]
+        if m != MARK_EMPTY {
+            let ml: bool = m == MARK_LINE
+            let sl: bool = ibuf[OFF_E_SOLUTION + e] == MARK_LINE
+            if ml != sl {
+                return e.to_i32()
+            }
+        } else if ibuf[OFF_E_SOLUTION + e] == MARK_LINE {
+            let a: u64 = ibuf[OFF_E_A + e].to_u64()
+            let b: u64 = ibuf[OFF_E_B + e].to_u64()
+            let s: i32 = pg_count_lines_incident(ibuf, OFF_E_MARK, a)
+                + pg_count_lines_incident(ibuf, OFF_E_MARK, b)
+            if s > score {
+                best = e.to_i32()
+                score = s
+            }
+        }
+    }
+    best
+}
+
+pub fn play_load_marks(mut ibuf: [i32], mut fbuf: [f32], marks_in: [i32], closures_in: [i32], moves: i32, hints: i32) {
+    let E: u64 = ibuf[H_E_COUNT].to_u64()
+    if marks_in.len() == E {
+        for e in 0..E {
+            ibuf[OFF_E_MARK + e] = marks_in[e]
+        }
+    }
+    ibuf[H_MOVES] = moves
+    ibuf[H_HINTS] = hints
+
+    let earlier: [u32; 512] = [0u32; 512]
+    let handled: bool = false
+    if closures_in.len() == E {
+        let all_flags: bool = for e in 0..E {
+            let v: i32 = closures_in[e]
+            if v != 0 && v != 1 {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_flags {
+            for e in 0..E {
+                if closures_in[e] != 0 {
+                    let w: u64 = e >> 5u64
+                    earlier[w] = earlier[w] | (1u32 << (e & 31u64).to_u32())
+                }
+            }
+            handled = true
+        }
+    }
+    if !handled {
+        let words: u64 = (E + 31u64) >> 5u64
+        let as_words: bool = closures_in.len() == words && closures_in.len() != E
+        if as_words {
+            for i in 0..closures_in.len() {
+                if closures_in[i] < 0 || closures_in[i].to_u64() < E {
+                    as_words = false
+                    break
+                }
+            }
+        }
+        if as_words {
+            for i in 0..closures_in.len() {
+                let v: u32 = closures_in[i].to_u32()
+                if v != 0u32 {
+                    earlier[i] = earlier[i] | v
+                }
+            }
+        } else {
+            for i in 0..closures_in.len() {
+                let idx: i32 = closures_in[i]
+                if idx >= 0 && idx.to_u64() < E {
+                    let eu: u64 = idx.to_u64()
+                    let w: u64 = eu >> 5u64
+                    earlier[w] = earlier[w] | (1u32 << (eu & 31u64).to_u32())
+                }
+            }
+        }
+    }
+
+    ibuf[H_UNDO_LEN] = 0
+    ibuf[H_REDO_LEN] = 0
+    ibuf[H_HIST_UNDO_TOP] = 0
+    ibuf[H_HIST_REDO_TOP] = 0
+    ibuf[H_LAST_FLAGS] = 0
+    ibuf[H_LAST_FIREFLY_V] = -1
+
+    let solved: bool = pg_set_win(mut ibuf, OFF_E_MARK)
+    if solved {
+        for e in 0..E {
+            ibuf[OFF_E_CLOSURE + e] = 0
+        }
+        ibuf[H_CLOSURES_COUNT] = 0
+    } else {
+        pg_closures(mut ibuf, OFF_E_MARK, OFF_E_MARK, earlier)
+    }
+    guide_update(mut ibuf, mut fbuf)
+    ibuf[H_PEAK_TIER] = pg_milestone_for(fbuf[FH_PROGRESS])
+}
+
+// Projected vertex position is cam + world * zoom; clip the segment to the visible rect.
+pub fn pick_edge(
+    ibuf: [i32],
+    fbuf: [f32],
+    px: f32,
+    py: f32,
+    cam_x: f32,
+    cam_y: f32,
+    zoom: f32,
+    unit: f32,
+    clip_l: f32,
+    clip_t: f32,
+    clip_r: f32,
+    clip_b: f32
+) -> i32 {
+    let E: u64 = ibuf[H_E_COUNT].to_u64()
+    let left: f64 = clip_l.to_f64()
+    let top: f64 = clip_t.to_f64()
+    let right: f64 = clip_r.to_f64()
+    let bottom: f64 = clip_b.to_f64()
+    let pxd: f64 = px.to_f64()
+    let pyd: f64 = py.to_f64()
+    let uf: f64 = unit.to_f64()
+    let best: f64 = PG_RADIUS * PG_RADIUS
+    let edge: i32 = -1
+    for i in 0..E {
+        if ibuf[OFF_E_START + i] != MARK_EMPTY {
+            continue
+        }
+        let u: u64 = ibuf[OFF_E_A + i].to_u64()
+        let v: u64 = ibuf[OFF_E_B + i].to_u64()
+        let uxf: f32 = cam_x + fbuf[FOFF_V_X + u] * zoom
+        let uyf: f32 = cam_y + fbuf[FOFF_V_Y + u] * zoom
+        let vxf: f32 = cam_x + fbuf[FOFF_V_X + v] * zoom
+        let vyf: f32 = cam_y + fbuf[FOFF_V_Y + v] * zoom
+        let pu: f64 = uxf.to_f64()
+        let pv: f64 = uyf.to_f64()
+        let dx: f64 = vxf.to_f64() - pu
+        let dy: f64 = vyf.to_f64() - pv
+        let length: f64 = dx * dx + dy * dy
+        if length == 0.0 {
+            continue
+        }
+        let lo: f64 = 0.0
+        let hi: f64 = 1.0
+        if dx == 0.0 {
+            if pu < left || pu > right {
+                continue
+            }
+        } else {
+            let a1: f64 = ((if dx > 0.0 { left } else { right }) - pu) / dx
+            if a1 > lo {
+                lo = a1
+            }
+            let a2: f64 = ((if dx > 0.0 { right } else { left }) - pu) / dx
+            if a2 < hi {
+                hi = a2
+            }
+        }
+        if dy == 0.0 {
+            if pv < top || pv > bottom {
+                continue
+            }
+        } else {
+            let b1: f64 = ((if dy > 0.0 { top } else { bottom }) - pv) / dy
+            if b1 > lo {
+                lo = b1
+            }
+            let b2: f64 = ((if dy > 0.0 { bottom } else { top }) - pv) / dy
+            if b2 < hi {
+                hi = b2
+            }
+        }
+        if lo >= hi {
+            continue
+        }
+        let rx0: f64 = pxd - pu
+        let ry0: f64 = pyd - pv
+        let t: f64 = (rx0 * dx + ry0 * dy) / length
+        if t < lo {
+            t = lo
+        }
+        if t > hi {
+            t = hi
+        }
+        let rx: f64 = rx0 - t * dx
+        let ry: f64 = ry0 - t * dy
+        let distance: f64 = (rx * rx + ry * ry) * uf * uf
+        if distance < best || (edge < 0 && distance == best) {
+            best = distance
+            edge = i.to_i32()
+        }
+    }
+    edge
+}
