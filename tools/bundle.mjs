@@ -862,6 +862,7 @@ async function buildStandaloneHtml({
         return '';
       }
       if (rel.includes('icon')) return '';
+      if (rel === 'canonical') return match;
       if (rel.includes('preload') || rel.includes('prefetch') || rel.includes('manifest')) {
         return '';
       }
@@ -1004,11 +1005,11 @@ ${scriptBlock}
     }
   }
 
-  // Zero external resource references.
-  const externalMatches = html.match(
-    /<(?:script|link)\b[^>]*(?:src|href)\s*=\s*["'](?:https?:)?\/\/[^"']+["'][^>]*>/gi,
-  );
-  if (externalMatches && externalMatches.length) {
+  // Zero external resource references (ignore metadata-only canonical links).
+  const externalMatches = (
+    html.match(/<(?:script|link)\b[^>]*(?:src|href)\s*=\s*["'](?:https?:)?\/\/[^"']+["'][^>]*>/gi) || []
+  ).filter((tag) => !/\brel\s*=\s*["']canonical["']/i.test(tag));
+  if (externalMatches.length) {
     warnings.push(`External tags still present (${externalMatches.length}): ${externalMatches[0].slice(0, 120)}`);
   }
 
