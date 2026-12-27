@@ -5,7 +5,7 @@
 import { ChimeboundCore, ABI, SCENE_NAMES } from './wasm-abi.js';
 import { ChimeboundStorage, MODES, localEpochDay } from './storage.js';
 import { ChimeboundAudio } from './audio.js';
-import { ChimeboundRenderer } from './renderer.js';
+import { ChimeboundRenderer, MAX_ZOOM } from './renderer.js';
 import { ChimeboundInput } from './input.js';
 import { ChimeboundUI } from './ui.js';
 
@@ -203,6 +203,11 @@ export class ChimeboundApp {
         this.audio.setAmbience(this.scene);
       }).catch(() => {});
     }
+  }
+
+  /** Light tap feedback in the Android app. The website stays silent. */
+  _tick() {
+    if (this.storage.getHaptics()) window.ChimeboundNative?.haptic?.();
   }
 
   _markInteracted() {
@@ -449,6 +454,7 @@ export class ChimeboundApp {
 
     const res = this.core.tapEdge(edge, mode);
     if (!res.changed) return;
+    this._tick();
 
     this.board = this.core.getBoardView();
     const now = performance.now();
@@ -487,6 +493,7 @@ export class ChimeboundApp {
     if (this.board.eMark[edge] !== ABI.MARK_LINE) return;
     this._handleUserGesture();
     if (this.finishPlaying) this._stopFinishPlayback();
+    this._tick();
     this.flash = {
       edge,
       mark: ABI.MARK_LINE,
@@ -611,6 +618,7 @@ export class ChimeboundApp {
     const n = this.core.nudge();
     let edge = n ? n.edge : this.core.hint();
     if (edge < 0) return;
+    this._tick();
     const mark = n ? n.mark : (this.board.eSolution[edge] === 1 ? ABI.MARK_LINE : ABI.MARK_EMPTY);
     const tier = n ? n.tier : 1;
     this.nudge = {
@@ -675,7 +683,9 @@ export class ChimeboundApp {
     const geom = this.renderer?.getGeometry?.(this._buildRenderState(performance.now()));
     const homeZoom = geom?.layout?.homeZoom ?? 1;
     if (this._isAtHome()) {
-      this._animateCameraTo(0, 0, Math.max(homeZoom * 2.2, 2.2));
+      // Large boards need more than a fixed step before single sides are easy to hit.
+      const spacing = (geom?.baseScale ?? 0) * (this.board?.typical ?? 0);
+      this._animateCameraTo(0, 0, Math.min(MAX_ZOOM, Math.max(homeZoom * 2.2, 2.2, spacing > 0 ? 50 / spacing : 0)));
     } else {
       this._animateCameraTo(0, 0, homeZoom);
     }
@@ -982,6 +992,8 @@ export class ChimeboundApp {
         motion,
         warnings: this.storage.getConflicts(),
         fade: this.storage.getFade(),
+        haptics: this.storage.getHaptics(),
+        swipeDraw: this.storage.getSwipeDraw(),
       },
       panelOpen: this.panelOpen,
       hoverEdge: this.hoverEdge,

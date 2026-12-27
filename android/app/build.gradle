@@ -1,0 +1,46 @@
+plugins {
+    id 'com.android.application'
+}
+
+// The whole game is one offline HTML file: node tools/bundle.mjs writes it to dist/.
+def game = rootProject.file('../dist/chimebound.html')
+def shell = rootProject.file('../shells/native-shell.js')
+
+abstract class CopyGame extends DefaultTask {
+    @InputFiles abstract ConfigurableFileCollection getSources()
+    @OutputDirectory abstract DirectoryProperty getOutput()
+    @TaskAction void copy() {
+        def dir = output.get().asFile
+        dir.deleteDir()
+        dir.mkdirs()
+        sources.files.each {
+            if (!it.file) throw new GradleException("Missing $it. Run: node tools/bundle.mjs")
+            new File(dir, it.name).bytes = it.bytes
+        }
+    }
+}
+
+android {
+    namespace 'game.chimebound'
+    compileSdk 36
+    defaultConfig {
+        // Same ID and signing key as the Java app, so this installs as an update to it.
+        applicationId 'game.chimebound'
+        minSdk 26
+        targetSdk 36
+        // Continues the Java app's install order (it ended at 28).
+        versionCode 29
+        versionName '0.0.0-dev'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+def copyGame = tasks.register('copyGame', CopyGame) {
+    sources.from(game, shell)
+}
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    variant.sources.assets.addGeneratedSourceDirectory(copyGame) { it.output }
+}

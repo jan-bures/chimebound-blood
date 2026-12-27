@@ -1,0 +1,61 @@
+/* Resources for Chimebound.exe.
+ * Build variables (pass with windres -D...):
+ *   CB_ICON        path of the .ico   (default "Chimebound.ico", relative to this file)
+ *   CB_VER_MAJOR/MINOR/PATCH/BUILD   numeric version (default 1.0.0.0)
+ *   CB_VER_STR     version string     (default "1.0.0.0")
+ */
+#include <windows.h>
+
+#ifndef CB_ICON
+#define CB_ICON "Chimebound.ico"
+#endif
+#ifndef CB_VER_MAJOR
+#define CB_VER_MAJOR 1
+#endif
+#ifndef CB_VER_MINOR
+#define CB_VER_MINOR 0
+#endif
+#ifndef CB_VER_PATCH
+#define CB_VER_PATCH 0
+#endif
+#ifndef CB_VER_BUILD
+#define CB_VER_BUILD 0
+#endif
+#ifndef CB_VER_STR
+#define CB_VER_STR "1.0.0.0"
+#endif
+
+/* First icon group = the exe's icon (Explorer, taskbar fallback, Alt-Tab). */
+1 ICON CB_ICON
+
+/* Application manifest (RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID). */
+1 24 "Chimebound.exe.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    CB_VER_MAJOR, CB_VER_MINOR, CB_VER_PATCH, CB_VER_BUILD
+ PRODUCTVERSION CB_VER_MAJOR, CB_VER_MINOR, CB_VER_PATCH, CB_VER_BUILD
+ FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
+ FILEFLAGS      0
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       VFT_APP
+ FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName",      "Chimebound"
+      VALUE "FileDescription",  "Chimebound"
+      VALUE "FileVersion",      CB_VER_STR
+      VALUE "InternalName",     "Chimebound"
+      VALUE "LegalCopyright",   "Copyright (C) Chimebound"
+      VALUE "OriginalFilename", "Chimebound.exe"
+      VALUE "ProductName",      "Chimebound"
+      VALUE "ProductVersion",   CB_VER_STR
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

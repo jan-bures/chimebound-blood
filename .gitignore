@@ -5,3 +5,7 @@ fixtures/golden-fixtures.json
 .blood/
 *.log
 node_modules/
+.gradle/
+local.properties
+*.jks
+*.keystore

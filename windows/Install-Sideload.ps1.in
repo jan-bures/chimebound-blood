@@ -1,0 +1,22 @@
+# Installs the test-signed Chimebound package on this PC.
+# Right-click > Run with PowerShell. Windows asks for administrator rights once,
+# to trust the bundled test certificate. Store builds need none of this.
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$package = Join-Path $here '@MSIX@'
+$certificate = Join-Path $here 'Chimebound-sideload.cer'
+
+$trusted = Get-ChildItem Cert:\LocalMachine\TrustedPeople |
+    Where-Object { $_.Thumbprint -eq (New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $certificate).Thumbprint }
+if (-not $trusted) {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        Start-Process powershell -Verb RunAs -Wait -ArgumentList @(
+            '-NoProfile', '-Command',
+            "Import-Certificate -FilePath '$certificate' -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null")
+    } else {
+        Import-Certificate -FilePath $certificate -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+    }
+}
+Add-AppxPackage -Path $package -ForceApplicationShutdown
+Write-Host 'Chimebound is installed. Find it in the Start menu.'

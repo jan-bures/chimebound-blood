@@ -1494,6 +1494,15 @@ export const UI_STYLES = `
 }
 `;
 
+function hasTouch() {
+  return typeof matchMedia === "function" && matchMedia("(any-pointer: coarse)").matches;
+}
+
+/** Only the Android app provides tap feedback. */
+function hasHaptics() {
+  return typeof window !== "undefined" && typeof window.ChimeboundNative?.haptic === "function";
+}
+
 export class ChimeboundUI {
   /**
    * @param {{
@@ -2548,6 +2557,8 @@ export class ChimeboundUI {
         ${toggleRow("fade", "Fade blocked sides", st.getFade())}
         ${toggleRow("conflicts", "Show conflicts", st.getConflicts())}
         ${toggleRow("motion", "Motion", st.getMotion())}
+        ${hasHaptics() ? toggleRow("haptics", "Haptics", st.getHaptics()) : ""}
+        ${hasTouch() ? toggleRow("swipeDraw", "Swipe to draw", st.getSwipeDraw()) : ""}
       </div>
       <div class="cb-keyboard-hint">Tab selects a volume · ← → adjusts</div>
       <button type="button" class="cb-btn cb-btn-primary cb-done-btn" data-action="settings-done" data-testid="settings-done">Done</button>
@@ -2777,7 +2788,10 @@ export class ChimeboundUI {
       uprightBtn.classList.toggle("is-active", !afterHours);
       uprightBtn.setAttribute("aria-pressed", !afterHours ? "true" : "false");
     }
-    const toggles = { fade: st.getFade(), conflicts: st.getConflicts(), motion: st.getMotion() };
+    const toggles = {
+      fade: st.getFade(), conflicts: st.getConflicts(), motion: st.getMotion(),
+      haptics: st.getHaptics(), swipeDraw: st.getSwipeDraw(),
+    };
     for (const [key, on] of Object.entries(toggles)) {
       const btn = this.panelEl.querySelector(`[data-testid="toggle-${key}"]`);
       if (btn) {
@@ -3256,6 +3270,11 @@ export class ChimeboundUI {
       this.storage.setMotion(next);
       this.handlers.onMotionChange?.(next);
       if (this.root) this.root.classList.toggle("no-motion", !next);
+    } else if (key === "haptics") {
+      next = this.storage.setHaptics(!this.storage.getHaptics());
+      if (next) window.ChimeboundNative?.haptic?.();
+    } else if (key === "swipeDraw") {
+      next = this.storage.setSwipeDraw(!this.storage.getSwipeDraw());
     } else {
       return;
     }

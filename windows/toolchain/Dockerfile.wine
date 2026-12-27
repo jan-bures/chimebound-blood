@@ -1,0 +1,23 @@
+# chimebound-wine: wine64 + Xvfb for headless smoke tests of the Windows build.
+#
+#   docker run --rm -v "$PWD/build/smoke-layout:/app" chimebound-wine \
+#       xvfb-run -a wine /app/Chimebound.exe
+#
+# Ubuntu 24.04 ships wine 9.0 (64-bit only install is enough for a 64-bit JVM).
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    WINEDEBUG=-all \
+    WINEPREFIX=/opt/wineprefix \
+    WINEARCH=win64
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        wine64 wine xvfb xauth x11-utils fonts-dejavu-core ca-certificates \
+        imagemagick x11-apps procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/lib/wine/wine64 /usr/local/bin/wine64 || true
+# Pre-create the prefix so test runs don't pay the wineboot cost each time
+# (no Mono/Gecko needed for a JVM).
+RUN WINEDLLOVERRIDES="mscoree,mshtml=" xvfb-run -a wineboot --init \
+    && wineserver -w \
+    && chmod -R a+rwX "$WINEPREFIX"
+WORKDIR /work

@@ -1,0 +1,28 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M33 47V61 M61 75H75V61 M47 33V75 M33 61H61"
+        android:strokeWidth="0.9" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:strokeColor="#568192" />
+    <path android:pathData="M75 73.2a1.8 1.8 0 1 1 0 3.6a1.8 1.8 0 1 1 0 -3.6Z"
+        android:fillColor="#568192" />
+    <path android:pathData="M33 33 H75 V61 H61 V75 H33 V61 H47 V47 H33Z"
+        android:strokeWidth="4.2" android:strokeLineCap="round" android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient android:type="linear" android:startX="33" android:startY="33"
+                android:endX="75" android:endY="75"
+                android:startColor="#FFF199" android:endColor="#FF7B32" />
+        </aapt:attr>
+    </path>
+    <path android:pathData="M54.3 45V49 M61 41V53 M67.7 44V50"
+        android:strokeWidth="3.45" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:strokeColor="#6DF3D2" />
+    <path android:pathData="M38.1 37.9 Q40 36.7 41.5 37.8 Q42.7 39.5 39.8 40.2 Q42.7 40.5 42 42.3 Q41.2 43.8 38.1 42.9 M66 66.6 Q67 64.5 69.3 65.6 Q71 67 68.7 69 L66 71 H70.3"
+        android:strokeWidth="1.6" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:strokeColor="#FFF5D5" />
+    <path android:pathData="M33 29.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z M61 29.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z M75 43.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z M61 57.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z M47 71.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z M47 43.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z M33 57.7a3.3 3.3 0 1 1 0 6.6a3.3 3.3 0 1 1 0 -6.6Z"
+        android:fillColor="#FFA844" />
+    <path android:pathData="M33 30.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z M61 30.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z M75 44.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z M61 58.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z M47 72.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z M47 44.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z M33 58.76a2.24 2.24 0 1 1 0 4.48a2.24 2.24 0 1 1 0 -4.48Z"
+        android:fillColor="#FFF7DD" />
+</vector>

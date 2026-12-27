@@ -1568,7 +1568,7 @@ async function suiteDesktopGameplay(driver, suite) {
   })()`);
   addCheck(suite, 'magnifier/zoom button fits zoomed+panned camera home', camFit.atHome === true && Math.abs(camFit.x) < 1.5 && Math.abs(camFit.y) < 1.5 && Math.abs(camFit.zoom - camFit.homeZoom) < 0.05, camFit);
 
-  // Magnifier zoom-in from home (btn-zoom toggles to 2.2) then fit again
+  // Magnifier zoom-in from home (at least 2.2, further on large boards) then fit again
   await driver.clickSelector('[data-testid="btn-zoom"]');
   await driver.waitUntil(async () => (await driver.evaluate(`window.__chimebound.app.cam.zoom`)) > 2.0, { timeout: 3000, interval: 60, label: 'btn-zoom magnifies from home' });
   const camMagnified = await driver.evaluate(`({ ...window.__chimebound.app.cam })`);
@@ -2413,6 +2413,62 @@ async function suiteMobileTouch(driver, suite) {
   addCheck(suite, 'second touch long-press toggles × mark off (back to empty)', markHold2 === MARK_EMPTY && movesAfterHold2 === movesAfterHold1 + 1, {
     edge: edgeHold, markAfterSecondLongPress: markHold2, movesBefore: movesAfterHold1, movesAfter: movesAfterHold2,
   });
+
+  // --- Swipe to draw: off by default (a swipe pans), then draws and erases a run of sides ---
+  const swipe = async (points) => {
+    await driver.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [points[0]] });
+    for (let i = 1; i < points.length; i++) for (let k = 1; k <= 8; k++) {
+      const a = points[i - 1], b = points[i], t = k / 8;
+      await driver.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }] });
+    }
+    await driver.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await sleep(200);
+  };
+  await driver.evaluate(`(window.__chimebound.app._handleClearBoard?.(), 1)`);
+  await resetCameraHome(driver);
+  // Three connected sides, followed dot by dot like a finger would.
+  const run = await driver.evalFn(() => {
+    const { app, getEdgeClientPoint } = window.__chimebound;
+    const b = app.board;
+    const free = (e) => b.eStart[e] === 0 && b.eMark[e] === 0;
+    const canvas = app.canvas.getBoundingClientRect();
+    const g = app.renderer.getGeometry(app._buildRenderState(performance.now()));
+    const dot = (v) => ({ x: canvas.left + g.px[v] * g.unit, y: canvas.top + g.py[v] * g.unit });
+    const next = (v, used) => { for (let e = 0; e < b.eCount; e++) if (!used.includes(e) && free(e) && (b.ea[e] === v || b.eb[e] === v)) return e; return -1; };
+    for (let e0 = 0; e0 < b.eCount; e0++) {
+      if (!free(e0)) continue;
+      const v1 = b.eb[e0], e1 = next(v1, [e0]);
+      if (e1 < 0) continue;
+      const v2 = b.ea[e1] + b.eb[e1] - v1, e2 = next(v2, [e0, e1]);
+      if (e2 < 0) continue;
+      const mid = (e) => { const q = getEdgeClientPoint(e); return { x: q.x, y: q.y }; };
+      return { edges: [e0, e1, e2], path: [mid(e0), dot(v1), mid(e1), dot(v2), mid(e2)] };
+    }
+    return { edges: [], path: [] };
+  });
+  requireCheck(suite, 'mobile: three connected editable sides exist', run.edges.length === 3, { run });
+  const runMarks = () => driver.evaluate(`[${run.edges.join(',')}].map((e) => window.__chimebound.app.board.eMark[e])`);
+  await swipe(run.path);
+  const panned = { marks: await runMarks(), atHome: await driver.evaluate('window.__chimebound.app._isAtHome()') };
+  addCheck(suite, 'swipe pans and draws nothing while Swipe to draw is off', panned.marks.every((m) => m === MARK_EMPTY) && panned.atHome === false, panned);
+  await resetCameraHome(driver);
+  await driver.tapSelector('[data-testid="btn-menu"]');
+  await driver.waitVisible('[data-testid="menu-body"]');
+  await driver.evaluate(`(window.__chimebound.app.ui.openPanel('settings'), 1)`);
+  await driver.waitVisible('[data-testid="settings-body"]');
+  await driver.tapSelector('[data-testid="toggle-swipeDraw"]');
+  const swipeOn = await driver.evaluate(`window.__chimebound.app.storage.getSwipeDraw()`);
+  const hapticsRow = await driver.evaluate(`!!document.querySelector('[data-testid="toggle-haptics"]')`);
+  addCheck(suite, 'settings: Swipe to draw toggles on, Haptics is hidden on the web', swipeOn === true && hapticsRow === false, { swipeOn, hapticsRow });
+  await driver.evaluate(`(window.__chimebound.app.ui.closePanel(), 1)`);
+  await sleep(350);
+  await swipe(run.path);
+  const drawn = { marks: await runMarks(), atHome: await driver.evaluate('window.__chimebound.app._isAtHome()') };
+  addCheck(suite, 'swipe draws every side along its path without moving the board', drawn.marks.every((m) => m === MARK_LINE) && drawn.atHome === true, drawn);
+  await swipe(run.path);
+  const erased = await runMarks();
+  addCheck(suite, 'swipe that starts on a line erases the run', erased.every((m) => m === MARK_EMPTY), { erased });
+  await driver.evaluate(`(window.__chimebound.app.storage.setSwipeDraw(false), 1)`);
 
   const mobileShot = await driver.captureScreenshot('mobile-portrait.png');
   addCheck(suite, 'screenshot mobile-portrait.png captured (390x844 @2x = 780x1688) & non-blank', mobileShot.bytes > 1000 && mobileShot.stats && mobileShot.stats.nonBlank !== false && mobileShot.stats.width === 780 && mobileShot.stats.height === 1688, mobileShot.stats);

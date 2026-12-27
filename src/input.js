@@ -85,6 +85,9 @@ export class ChimeboundInput {
     this._pinching = false;
     this._moved = false;
     this._overview = false;
+    this._gliding = false;
+    this._glideMode = 0;
+    this._lastGlideEdge = -1;
     this._activeTouchId = null;
     this._downEdge = -1;
     this._downCssX = 0;
@@ -965,6 +968,7 @@ export class ChimeboundInput {
     } else if (count === 2) {
       this._clearLongPress();
       this._held = false;
+      this._gliding = false;
       this._dragging = false;
       this._moved = true;
       this._overview = false;
@@ -1013,9 +1017,17 @@ export class ChimeboundInput {
     if (e.pointerId !== this._activeTouchId) return;
     const x = css.x / geom.unit, y = css.y / geom.unit;
     if (this._held) return;
+    if (this._gliding) {
+      this._glide(e, css, geom);
+      return;
+    }
     if (!this._dragging) {
       if (Math.hypot(css.x - this._downCssX, css.y - this._downCssY) > PAN_SLOP) {
         this._clearLongPress();
+        if (this._startGlide(geom)) {
+          this._glide(e, css, geom);
+          return;
+        }
         this._dragging = true;
         this._moved = true;
         this._lastX = this._downX;
@@ -1064,7 +1076,7 @@ export class ChimeboundInput {
     }
     if (e.pointerId !== this._activeTouchId) return;
     if (cancelled) { this._resetTouchFlags(); return; }
-    if (this._dragging) { this._resetTouchFlags(); return; }
+    if (this._dragging || this._gliding) { this._resetTouchFlags(); return; }
     if (this._held) { this._resetTouchFlags(); return; }
     if (this._moved) { this._resetTouchFlags(); return; }
     if (geom) {
@@ -1087,7 +1099,36 @@ export class ChimeboundInput {
     this._resetTouchFlags();
   }
 
+  /** Swipe to draw: the first side decides whether the whole swipe draws or erases. */
+  _startGlide(geom) {
+    const board = this._getBoard();
+    const edge = this._downEdge;
+    if (!this._getSettings().swipeDraw || this._overview || geom.spacing < 28 || edge < 0) return false;
+    if (!board || !board.eStart || board.eStart[edge] !== 0) return false;
+    this._gliding = true;
+    this._glideMode = board.eMark[edge] === 1 ? 4 : 2; // set_empty : set_line
+    this._lastGlideEdge = edge;
+    this._applyEdge(edge, this._glideMode);
+    return true;
+  }
+
+  _glide(e, css, geom) {
+    // Fast swipes arrive as several positions in one event.
+    const steps = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+    const points = steps.length > 1 ? steps.map((p) => this._cssPoint(p)) : [css];
+    for (const point of points) {
+      const edge = this._nearestEdge(point.x, point.y, geom);
+      const board = this._getBoard();
+      if (edge < 0 || edge === this._lastGlideEdge || !board || board.eStart[edge] !== 0) continue;
+      if (board.eMark[edge] === (this._glideMode === 2 ? 1 : 0)) continue;
+      this._lastGlideEdge = edge;
+      this._applyEdge(edge, this._glideMode);
+    }
+  }
+
   _resetTouchFlags() {
+    this._gliding = false;
+    this._lastGlideEdge = -1;
     this._clearLongPress();
     this._activeTouchId = null;
     this._dragging = false;
@@ -1127,11 +1168,12 @@ export class ChimeboundInput {
     if (fn) { try { fn(ms); } catch { /* ignore */ } }
   }
 
-  _pluck(cssX, cssY, geom) {
+  /** The side under a finger, ignoring its ends so a swipe through a dot stays on its path. */
+  _nearestEdge(cssX, cssY, geom) {
     const board = this._getBoard();
-    if (!board || !board.ea || !board.eb) return;
+    if (!board || !board.ea || !board.eb) return -1;
     const x = cssX / geom.unit, y = cssY / geom.unit;
-    const ea = board.ea, eb = board.eb, eMark = board.eMark;
+    const ea = board.ea, eb = board.eb;
     let best = -1;
     let range = Math.min(24, geom.spacing * 0.36);
     for (let i = 0; i < ea.length; i++) {
@@ -1144,6 +1186,12 @@ export class ChimeboundInput {
       const d = Math.hypot(x - geom.px[a] - t * dx, y - geom.py[a] - t * dy);
       if (d < range) { range = d; best = i; }
     }
+    return best;
+  }
+
+  _pluck(cssX, cssY, geom) {
+    const best = this._nearestEdge(cssX, cssY, geom);
+    const eMark = this._getBoard()?.eMark;
     if (best >= 0 && best !== this._lastPluckEdge && (!eMark || eMark[best] === 1)) {
       this._lastPluckEdge = best;
       const fn = this._action('onPluck');

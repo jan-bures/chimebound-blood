@@ -1,0 +1,21 @@
+#Chimebound preferences
+#Sun Dec 27 21:06:24 CET 2026
+0lastWin=l\:18
+fade=b\:false
+keepsakes=s\:13,1,0,2,2,987654321,7,1,0,0
+level=i\:49
+mode=i\:0
+odd\ key\:\=\#=s\:é \\ "x"\n♫
+save0=s\:0.18
+save0closures=s\:
+save0hints=i\:15
+save0layout=i\:2
+save0marks=s\:AAEAAAEAAQEAAAEBAAAAAQAAAAEBAAAAAAEAAQEAAAD/AAABAQEAAQEAAQEAAAAAAAAAAAEAAQEAAAAA
+save0moves=i\:17
+save0scene=i\:0
+seed=l\:-1234567890123456789
+view0x=f\:be99999a
+view0zoom=f\:3fe00000
+volume.taps=i\:40
+warnings=b\:false
+wins=i\:57

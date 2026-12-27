@@ -31,6 +31,10 @@ const LEN_BUF: u64 = 57376
 const SUM_X: u64 = 57376
 const SUM_Y: u64 = 65568
 const SUM_C: u64 = 73760
+const GRID_X: u64 = 81952
+const GRID_Y: u64 = 90144
+const PULL: u64 = 98336
+const EASE: u64 = 106528
 
 // ── Post-build scratch ──────────────────────────────────────────────────────
 const B_DEG: u64 = 360544
@@ -424,15 +428,73 @@ fn shape_soften(mut ibuf: [i32], mut fbuf: [f32], ecount: i32, pcount: i32) {
         }
         e += 1
     }
-    let i: i32 = 0
-    while i < pcount {
-        let iu: u64 = i.to_u64()
-        if fbuf[SUM_C + iu] == 2.0f32 {
-            fbuf[RAW_FX + iu] = fbuf[RAW_FX + iu] * 0.56f32 + fbuf[SUM_X + iu] * 0.22f32
-            fbuf[RAW_FY + iu] = fbuf[RAW_FY + iu] * 0.56f32 + fbuf[SUM_Y + iu] * 0.22f32
-        }
-        i += 1
+    // Rounding a corner that is itself a triangle would flatten the cell and shrink
+    // its clue to a speck. Ease the rounding there until the number has room.
+    for i in 0..pcount.to_u64() {
+        fbuf[GRID_X + i] = fbuf[RAW_FX + i]
+        fbuf[GRID_Y + i] = fbuf[RAW_FY + i]
+        fbuf[PULL + i] = if fbuf[SUM_C + i] == 2.0f32 { 0.44f32 } else { 0.0f32 }
     }
+    let cramped: bool = true
+    let pass: i32 = 0
+    while cramped && pass < 40 {
+        for i in 0..pcount.to_u64() {
+            let pull: f32 = fbuf[PULL + i]
+            fbuf[RAW_FX + i] = fbuf[GRID_X + i] * (1.0f32 - pull) + fbuf[SUM_X + i] * 0.5f32 * pull
+            fbuf[RAW_FY + i] = fbuf[GRID_Y + i] * (1.0f32 - pull) + fbuf[SUM_Y + i] * 0.5f32 * pull
+            fbuf[EASE + i] = 0.0f32
+        }
+        cramped = false
+        let c: i32 = 0
+        while c < ibuf[RAW_C] {
+            let off: i32 = ibuf[CELL_OFF + c.to_u64()]
+            let n: i32 = ibuf[CELL_OFF + (c + 1).to_u64()] - off
+            if n == 3 && triangle_clearance(ibuf, fbuf, off) < 0.19 {
+                cramped = true
+                let k: i32 = 0
+                while k < 3 {
+                    let eu: u64 = ibuf[CELL_EDGES + (off + k).to_u64()].to_u64()
+                    fbuf[EASE + ibuf[RAW_EA + eu].to_u64()] = 1.0f32
+                    fbuf[EASE + ibuf[RAW_EB + eu].to_u64()] = 1.0f32
+                    k += 1
+                }
+            }
+            c += 1
+        }
+        for i in 0..pcount.to_u64() {
+            if fbuf[EASE + i] != 0.0f32 {
+                fbuf[PULL + i] = fbuf[PULL + i] * 0.9f32
+            }
+        }
+        pass += 1
+    }
+}
+
+// Distance from a triangle's centroid to its nearest side: a third of its shortest height.
+fn triangle_clearance(ibuf: [i32], fbuf: [f32], off: i32) -> f64 {
+    let longest: f64 = 0.0
+    let k: i32 = 0
+    while k < 3 {
+        let eu: u64 = ibuf[CELL_EDGES + (off + k).to_u64()].to_u64()
+        let u: u64 = ibuf[RAW_EA + eu].to_u64()
+        let w: u64 = ibuf[RAW_EB + eu].to_u64()
+        let dx: f32 = fbuf[RAW_FX + u] - fbuf[RAW_FX + w]
+        let dy: f32 = fbuf[RAW_FY + u] - fbuf[RAW_FY + w]
+        longest = max_f64(longest, dx.to_f64().hypot(dy.to_f64()))
+        k += 1
+    }
+    let base: u64 = ibuf[CELL_EDGES + off.to_u64()].to_u64()
+    let next: u64 = ibuf[CELL_EDGES + (off + 1).to_u64()].to_u64()
+    let ia: i32 = ibuf[RAW_EA + base]
+    let ib: i32 = ibuf[RAW_EB + base]
+    let na: i32 = ibuf[RAW_EA + next]
+    let nb: i32 = ibuf[RAW_EB + next]
+    let ic: i32 = if na == ia || na == ib { nb } else { na }
+    let ax: f32 = fbuf[RAW_FX + ia.to_u64()]
+    let ay: f32 = fbuf[RAW_FY + ia.to_u64()]
+    let cross: f32 = (fbuf[RAW_FX + ib.to_u64()] - ax) * (fbuf[RAW_FY + ic.to_u64()] - ay) -
+        (fbuf[RAW_FY + ib.to_u64()] - ay) * (fbuf[RAW_FX + ic.to_u64()] - ax)
+    cross.abs().to_f64() / (3.0 * longest)
 }
 
 fn shapes_lattice(mut ibuf: [i32], mut fbuf: [f32], pattern: i32, v: i32, n: i32) {
@@ -1337,6 +1399,31 @@ pub fn build_board_mesh(mut ibuf: [i32], mut fbuf: [f32], pattern: i32, variant:
             cx = cx + (fbuf[FOFF_V_X + u.to_u64()] + fbuf[FOFF_V_X + w.to_u64()]) / div
             cy = cy + (fbuf[FOFF_V_Y + u.to_u64()] + fbuf[FOFF_V_Y + w.to_u64()]) / div
             k += 1
+        }
+        if len == 3 {
+            // The average corner crowds the thin tip of a narrow triangle. The incenter
+            // is equally far from all sides, so the clue gets the most room.
+            let perimeter: f32 = 0.0f32
+            let sum_x: f32 = 0.0f32
+            let sum_y: f32 = 0.0f32
+            let k: i32 = 0
+            while k < 3 {
+                let eu: u64 = ibuf[OFF_F_EDGES + (off + k).to_u64()].to_u64()
+                let nu: u64 = ibuf[OFF_F_EDGES + (off + (k + 1) % 3).to_u64()].to_u64()
+                let u: i32 = ibuf[OFF_E_A + eu]
+                let w: i32 = ibuf[OFF_E_B + eu]
+                let na: i32 = ibuf[OFF_E_A + nu]
+                let opposite: i32 = if na == u || na == w { ibuf[OFF_E_B + nu] } else { na }
+                let dx: f32 = fbuf[FOFF_V_X + u.to_u64()] - fbuf[FOFF_V_X + w.to_u64()]
+                let dy: f32 = fbuf[FOFF_V_Y + u.to_u64()] - fbuf[FOFF_V_Y + w.to_u64()]
+                let side: f32 = dx.to_f64().hypot(dy.to_f64()).to_f32()
+                perimeter = perimeter + side
+                sum_x = sum_x + side * fbuf[FOFF_V_X + opposite.to_u64()]
+                sum_y = sum_y + side * fbuf[FOFF_V_Y + opposite.to_u64()]
+                k += 1
+            }
+            cx = sum_x / perimeter
+            cy = sum_y / perimeter
         }
         fbuf[FOFF_F_CX + fu] = cx
         fbuf[FOFF_F_CY + fu] = cy

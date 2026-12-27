@@ -1,0 +1,32 @@
+# chimebound-winehq: WineHQ development build (newer than Ubuntu's wine 9.0) for
+# running Windows SDK tools such as makepri.exe.
+#
+# Why: makepri pretty-prints its XML by SAX-parsing into MXXMLWriter; wine <= 11.0
+# returns E_NOTIMPL from MXXMLWriter::putDocumentLocator, so makepri fails with
+# "PRI222: 0x80004001". Fixed in the wine 11.x development series (11.23 verified).
+# Native msxml6 via winetricks is NOT a workaround (it crashes during DLL init).
+#
+#   docker run --rm -v "$PWD:/w" chimebound-winehq wine /w/makepri.exe ...
+FROM ubuntu:24.04
+ARG WINE_VERSION=11.23~noble-1
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    WINEDEBUG=-all \
+    WINEPREFIX=/opt/wineprefix \
+    WINEARCH=win64
+RUN dpkg --add-architecture i386 \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg xvfb xauth \
+    && mkdir -pm755 /etc/apt/keyrings \
+    && curl -fsSL https://dl.winehq.org/wine-builds/winehq.key | gpg --dearmor -o /etc/apt/keyrings/winehq-archive.key \
+    && echo "deb [arch=amd64,i386 signed-by=/etc/apt/keyrings/winehq-archive.key] https://dl.winehq.org/wine-builds/ubuntu/ noble main" \
+         > /etc/apt/sources.list.d/winehq.list \
+    && apt-get update \
+    && apt-get install -y --install-recommends \
+         winehq-devel=${WINE_VERSION} wine-devel=${WINE_VERSION} \
+         wine-devel-amd64=${WINE_VERSION} wine-devel-i386=${WINE_VERSION} \
+    && rm -rf /var/lib/apt/lists/*
+ENV PATH=/opt/wine-devel/bin:$PATH
+RUN WINEDLLOVERRIDES="mscoree,mshtml=" timeout 300 xvfb-run -a sh -c 'wineboot --init && wineserver -w' \
+    && chmod -R a+rwX "$WINEPREFIX" \
+    && wine --version
+WORKDIR /work
