@@ -2414,6 +2414,13 @@ async function suiteMobileTouch(driver, suite) {
     edge: edgeHold, markAfterSecondLongPress: markHold2, movesBefore: movesAfterHold1, movesAfter: movesAfterHold2,
   });
 
+  // --- Closing a panel with a key gives focus back to the board without a ring around the screen ---
+  await driver.evaluate(`(() => { document.getElementById('board-canvas').focus(); window.__chimebound.app.ui.openPanel('menu'); })()`);
+  await driver.pressKey('Escape', { code: 'Escape', vk: 27 });
+  const ring = await driver.evaluate(`(() => { const c = document.getElementById('board-canvas');
+    return { focused: document.activeElement === c, keyboard: c.matches(':focus-visible'), outline: getComputedStyle(c).outlineStyle }; })()`);
+  addCheck(suite, 'board shows no focus ring after a panel closes', ring.focused && ring.keyboard && ring.outline === 'none', ring);
+
   // --- Swipe to draw: off by default (a swipe pans), then draws and erases a run of sides ---
   const swipe = async (points) => {
     await driver.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [points[0]] });
