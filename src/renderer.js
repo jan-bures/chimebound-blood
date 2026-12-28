@@ -394,6 +394,9 @@ export function pickEdgeJS(x, y, unit, px, py, ea, eb, eStart, left, top, right,
 
 // ---------------------------------------------------------------- canvas helpers
 
+// Extra text weight in CSS pixels on low-density screens, and CSS pixels per display unit.
+let thinText = 0, textUnit = 1;
+
 function setFont(ctx, size, font) {
   if (font === FONT_MED) ctx.font = `500 ${size}px ${FONT_SANS}`;
   else ctx.font = `normal ${size}px ${font}`;
@@ -476,6 +479,13 @@ function label(ctx, s, x, y, size, color, font = FONT_SANS) {
   ctx.fillStyle = cssColor(color);
   const baseline = verticalBaseline(ctx, size, y);
   ctx.fillText(String(s), x, baseline);
+  // Strokes thinner than a screen pixel come out dim, so give small text a little more weight.
+  const weight = thinText * clamp((20 - size * textUnit) / 6, 0, 1);
+  if (weight > 0) {
+    ctx.strokeStyle = ctx.fillStyle;
+    ctx.lineWidth = weight / textUnit;
+    ctx.strokeText(String(s), x, baseline);
+  }
 }
 
 function cap(ctx, s, x, y, size, color) {
@@ -1718,11 +1728,12 @@ export function drawWireframePreview(canvas, meshData, accentColor = COLORS.ACCE
   let cssH = Number(options.canvasHeight) || (typeof canvas.clientHeight === 'number' ? canvas.clientHeight : 0);
   if (!(cssW > 0)) cssW = (canvas.width ? canvas.width / dpr : 0) || Number(options.width) || 80;
   if (!(cssH > 0)) cssH = (canvas.height ? canvas.height / dpr : 0) || Number(options.height) || 78;
-  const targetW = Math.max(1, Math.round(cssW * dpr));
-  const targetH = Math.max(1, Math.round(cssH * dpr));
+  const backing = Number(options.dpr) || backingScale(cssW, cssH);
+  const targetW = Math.max(1, Math.round(cssW * backing));
+  const targetH = Math.max(1, Math.round(cssH * backing));
   if (canvas.width !== targetW) canvas.width = targetW;
   if (canvas.height !== targetH) canvas.height = targetH;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.setTransform(backing, 0, 0, backing, 0, 0);
   ctx.clearRect(0, 0, cssW, cssH);
   const x = Number.isFinite(options.x) ? options.x : cssW / 2;
   const y = Number.isFinite(options.y) ? options.y : cssH / 2;
@@ -1754,6 +1765,18 @@ export function drawWireframePreview(canvas, meshData, accentColor = COLORS.ACCE
 }
 
 // ---------------------------------------------------------------- renderer
+
+const MAX_BACKING_PIXELS = 3840 * 2160;
+
+/**
+ * Canvas pixels per CSS pixel. Below 2 device pixels per CSS pixel, thin lines, dots and small
+ * numbers look jagged, so draw up to twice as fine and let the browser scale it down smoothly.
+ */
+export function backingScale(cssW, cssH, dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1) {
+  if (dpr >= 2) return dpr;
+  const room = Math.sqrt(MAX_BACKING_PIXELS / Math.max(1, cssW * cssH)) / dpr;
+  return dpr * Math.max(1, Math.min(2, room));
+}
 
 export class ChimeboundRenderer {
   /**
@@ -1958,7 +1981,7 @@ export class ChimeboundRenderer {
   }
 
   _resizeBackingStore(cssW, cssH) {
-    const dpr = Number(this.options.dpr) || (typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+    const dpr = Number(this.options.dpr) || backingScale(cssW, cssH);
     const bw = Math.max(1, Math.round(cssW * dpr));
     const bh = Math.max(1, Math.round(cssH * dpr));
     if (this.canvas.width !== bw) this.canvas.width = bw;
@@ -2077,6 +2100,9 @@ export class ChimeboundRenderer {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
     ctx.setTransform(dpr * geom.unit, 0, 0, dpr * geom.unit, 0, 0);
+    textUnit = geom.unit;
+    thinText = 0.28 * clamp(2 - ((typeof window !== 'undefined' && window.devicePixelRatio) || 1), 0, 1);
+    if ('textRendering' in ctx) ctx.textRendering = 'geometricPrecision'; // Windows otherwise snaps letters to pixels.
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.textAlign = 'center';

@@ -473,6 +473,7 @@ export const UI_STYLES = `
   inset: 0;
   z-index: 10;
   pointer-events: none;
+  will-change: transform; /* Grey text smoothing: ClearType leaves coloured fringes on Windows. */
   color: var(--cb-cream);
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 15px;
@@ -481,6 +482,24 @@ export const UI_STYLES = `
   -webkit-user-select: none;
   user-select: none;
 }
+/* Windows snaps small letters to whole pixels, which looks jagged on low-density screens.
+   Lay the interface out at twice the size and scale it down, like the board's canvas.
+   Safari is left out: it does not need this, and measures zoomed elements differently. */
+@supports (zoom: 2) and (not (font: -apple-system-body)) { @media (max-resolution: 1.99dppx) {
+  .cb-ui { zoom: 2; inset: 0 auto auto 0; width: 200%; height: 200%; transform: scale(.5); transform-origin: 0 0; }
+  .cb-ui .cb-panel { scrollbar-width: auto; }
+  /* Chromium mirrors a blurred backdrop inside a scaled layer, so undo the scale for the blur alone. */
+  .cb-ui .cb-toolbar, .cb-ui .cb-finish-bar { -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .cb-ui .cb-scrim { -webkit-backdrop-filter: blur(1px); backdrop-filter: blur(1px); } /* The zoom doubles it. */
+  .cb-ui .cb-scrim, .cb-toolbar::before, .cb-finish-bar::before {
+    inset: 0 auto auto 0; width: 50%; height: 50%; transform: scale(2); transform-origin: 0 0;
+  }
+  .cb-toolbar::before, .cb-finish-bar::before {
+    content: ""; position: absolute; z-index: -1; pointer-events: none; border-radius: 14.5px;
+    -webkit-backdrop-filter: blur(7px) saturate(1.12); backdrop-filter: blur(7px) saturate(1.12);
+  }
+  .cb-finish-bar::before { border-radius: 11.5px; }
+} }
 .cb-ui *, .cb-ui *::before, .cb-ui *::after { box-sizing: border-box; }
 .cb-ui [hidden] { display: none !important; }
 :where(.cb-ui) button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }

@@ -1680,6 +1680,17 @@ async function suiteDesktopGameplay(driver, suite) {
   addCheck(suite, 'Next puzzle advances to Level 2 (Journey)', l2.mode === 0 && l2.level === 2 && l2.seed !== '18' && l2.won === false && l2.eCount > 0, {
     mode: l2.mode, level: l2.level, seed: l2.seed, sceneName: l2.sceneName, eCount: l2.eCount,
   });
+  // Chromium mirrors a blurred backdrop when its layer is scaled, so each one must end up at scale 1.
+  const blurs = await driver.evaluate(`(() => {
+    const scale = (e, pseudo) => { let s = 1; const t = (el, p) => { const m = getComputedStyle(el, p).transform; if (m !== 'none') s *= new DOMMatrix(m).a; };
+      if (pseudo) t(e, pseudo); for (; e; e = e.parentElement) t(e); return s; };
+    const out = [], hidden = [...document.querySelectorAll('.cb-scrim[hidden], .cb-finish-bar[hidden]')];
+    for (const e of hidden) e.hidden = false; // Hidden elements report no transform.
+    for (const e of document.querySelectorAll('.cb-ui, .cb-ui *')) for (const p of [undefined, '::before'])
+      if ((getComputedStyle(e, p).backdropFilter || 'none') !== 'none') out.push([String(e.className) + (p || ''), scale(e, p)]);
+    for (const e of hidden) e.hidden = true;
+    return { layout: getComputedStyle(document.querySelector('.cb-ui')).zoom, out }; })()`);
+  addCheck(suite, 'blurred backdrops are not drawn in a scaled layer', blurs.out.length === 3 && blurs.out.every(([, s]) => Math.abs(s - 1) < .001), blurs);
   addCheck(suite, 'Level 2 board renders non-blank with toolbar restored, finish bar hidden', l2Canvas.nonBlank === true && l2Toolbar.visible === true && l2Finish.visible === false, {
     canvas: l2Canvas, toolbarVisible: l2Toolbar.visible, finishVisible: l2Finish.visible,
   });

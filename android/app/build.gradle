@@ -29,7 +29,7 @@ android {
         minSdk 26
         targetSdk 36
         // Continues the Java app's install order (it ended at 28).
-        versionCode 30
+        versionCode 31
         versionName '0.0.0-dev'
     }
     compileOptions {

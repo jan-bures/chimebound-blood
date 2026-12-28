@@ -116,6 +116,7 @@ export class ChimeboundApp {
 
     this.renderer = new ChimeboundRenderer(this.canvas, this.core, {
       drawCompactCaption: false,
+      ctxAlpha: true, // An opaque canvas gets coloured ClearType fringes on Windows.
     });
 
     this.ui = new ChimeboundUI({
