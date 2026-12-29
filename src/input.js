@@ -233,6 +233,7 @@ export class ChimeboundInput {
   }
 
   _getSettings() {
+    if (this.options.getSettings) return this.options.getSettings();
     const s = this._getState();
     if (this.options.settings && typeof this.options.settings === 'object') return this.options.settings;
     if (s.settings && typeof s.settings === 'object') return s.settings;
@@ -405,13 +406,13 @@ export class ChimeboundInput {
     this._invalidate();
   }
 
-  _panBy(dx, dy) {
-    const geom = this._geom();
+  _panBy(dx, dy, geom = this._geom()) {
     if (!geom) return;
     const cam = this._readCam();
     const z = cam.zoom;
     const nx = this._cameraLimit(geom, cam.x + dx, geom.cx, geom.w / 2, geom.boardWidth * geom.baseScale * z);
     const ny = this._cameraLimit(geom, cam.y + dy, geom.restY(z), geom.h / 2, geom.boardHeight * geom.baseScale * z);
+    if (nx === cam.x && ny === cam.y) return;
     this._writeCam(nx, ny, z);
     this._invalidate();
   }
@@ -428,11 +429,10 @@ export class ChimeboundInput {
   }
 
   /** Zooms by factor around a display-unit point (used by wheel and keyboard). */
-  zoomAround(factor, xDisp, yDisp) {
+  zoomAround(factor, xDisp, yDisp, geom = this._geom()) {
     if (!(factor > 0) || factor === 1 || !Number.isFinite(factor)) return;
     if (this._isPanelOpen()) return;
     this._cancelAnimation();
-    const geom = this._geom();
     if (!geom) return;
     const cam = this._readCam();
     const oldZoom = cam.zoom;
@@ -453,7 +453,7 @@ export class ChimeboundInput {
     if (this._isPanelOpen()) return;
     const geom = this._geom();
     if (!geom) return;
-    this.zoomAround(factor, geom.w / 2, geom.h / 2);
+    this.zoomAround(factor, geom.w / 2, geom.h / 2, geom);
   }
 
   _zoomToPoint(cssX, cssY) {
@@ -845,7 +845,7 @@ export class ChimeboundInput {
     this._lastMouseCss = { x: css.x, y: css.y };
     this._updateHover(css.x, css.y, geom);
     const factor = Math.pow(WHEEL_STEP, -dy / 100);
-    this.zoomAround(factor, css.x / geom.unit, css.y / geom.unit);
+    this.zoomAround(factor, css.x / geom.unit, css.y / geom.unit, geom);
   }
 
   // ------------------------------------------------------------ mouse
@@ -892,7 +892,7 @@ export class ChimeboundInput {
       if (this._panning) {
         const dx = x - this._lastX, dy = y - this._lastY;
         this._lastX = x; this._lastY = y;
-        if (dx || dy) this._panBy(dx, dy);
+        if (dx || dy) this._panBy(dx, dy, geom);
       }
       return;
     }
@@ -1038,7 +1038,7 @@ export class ChimeboundInput {
     }
     const dx = x - this._lastX, dy = y - this._lastY;
     this._lastX = x; this._lastY = y;
-    if (dx || dy) this._panBy(dx, dy);
+    if (dx || dy) this._panBy(dx, dy, geom);
   }
 
   _onTouchUp(e, css, cancelled) {

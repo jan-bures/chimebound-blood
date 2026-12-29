@@ -1419,9 +1419,43 @@ async function suiteDesktopGameplay(driver, suite) {
     eventTypes: rightEvents.map((e) => e.type).slice(0, 12),
   });
 
-  // wait for full asset decode
+  // Ordinary play should retain one landscape. Explicit preloading still verifies every asset.
   let audio = null;
   try {
+    await driver.waitUntil(() => driver.evaluate(`window.__chimebound.app.audio.decodedAmbience >= 1`),
+      { timeout: 15000, label: 'active ambience ready' });
+    const sceneAssets = await driver.evalFn(() => {
+      const { audio, renderer, scene } = window.__chimebound.app;
+      return {
+        prints: renderer.prints.filter(Boolean).length,
+        buffers: audio._ambienceBuffers.filter(Boolean).length,
+        current: !!audio._ambienceBuffers[scene] && !!renderer._printFor(scene),
+      };
+    });
+    addCheck(suite, 'only the active landscape and its soundscape are loaded',
+      sceneAssets.prints === 1 && sceneAssets.buffers === 1 && sceneAssets.current, sceneAssets);
+    await driver.waitUntil(() => driver.evaluate('window.__chimebound.app.rafId == null'),
+      { timeout: 5000, label: 'animation settled' });
+    const idle = await driver.evalFn(async () => {
+      const app = window.__chimebound.app;
+      const previous = app.renderer.lastState;
+      await new Promise(resolve => setTimeout(resolve, 200));
+      return { pendingFrame: app.rafId != null, painted: previous !== app.renderer.lastState };
+    });
+    addCheck(suite, 'idle board stops requesting frames', !idle.pendingFrame && !idle.painted, idle);
+    // Mute the soundscape between taps, then verify automatic wake on unmute.
+    await driver.evaluate('window.__chimebound.app.audio.setVolume("ambience", 0)');
+    await driver.waitUntil(() => driver.evaluate('window.__chimebound.app.audio.ctx.state === "suspended"'),
+      { timeout: 5000, label: 'silent audio context suspended' });
+    const silent = await driver.getAudio();
+    addCheck(suite, 'silent audio context sleeps', silent.state === 'suspended' && !silent.activeVoices, { state: silent.state });
+    await driver.evaluate('window.__chimebound.app.audio.setVolume("ambience", 100)');
+    await driver.waitUntil(() => driver.evaluate('window.__chimebound.app.audio.getDiagnostics().ambienceGain > 0.05'),
+      { timeout: 5000, label: 'ambience resumed' });
+    const resumed = await driver.getAudio();
+    addCheck(suite, 'unmuting wakes audio and restores the soundscape', resumed.unlocked && resumed.ambienceGain > 0,
+      { state: resumed.state, gain: resumed.ambienceGain });
+    await driver.evaluate('window.__chimebound.app.audio.whenReady()', { timeoutMs: 45000 });
     audio = await waitAudioReady(driver, 45000);
     addCheck(suite, 'audio unlocked with decodedVoices === 72 and decodedAmbience === 10', audio.decodedVoices === 72 && audio.decodedAmbience === 10 && audio.unlocked === true, {
       unlocked: audio.unlocked, state: audio.state, decodedVoices: audio.decodedVoices, decodedAmbience: audio.decodedAmbience,
@@ -2659,6 +2693,38 @@ async function suiteMetrics(driver, suite, ctx) {
     const allOk = bench.every((b, i) => b.size === i && Number.isFinite(b.avgMs) && b.avgMs >= 0 && b.eCount > 0);
     addCheck(suite, 'core.generate benchmark completed for Small/Medium/Large/Huge', allOk, bench);
   }
+
+  // The generation benchmark leaves a Huge puzzle in the core. Solve it in
+  // memory, then compare the same celebration frame with and without caching.
+  const layer = await driver.evalFn(() => {
+    const app = window.__chimebound.app;
+    const { core, renderer, canvas } = app;
+    const marks = Array.from(core.getBoardView().eSolution, v => v === 1 ? 1 : 0);
+    core.loadMarks(marks, [], 0, 0);
+    const board = core.getBoardView();
+    const score = core.getMusicScore();
+    const state = {
+      board, score, scene: 0, complete: true, settings: { motion: true },
+      finish: { elapsedMs: 1000, timeMs: 820, resolutionMs: score.resolutionMs },
+    };
+    const pixels = () => renderer.ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    renderer.render(state);
+    const reference = pixels();
+    state.reuseSolvedBoard = true;
+    renderer.render(state);
+    const first = renderer._solved;
+    renderer.render(state);
+    const reused = !!first && first === renderer._solved;
+    const actual = pixels();
+    let delta = 0;
+    for (let i = 0; i < actual.length; i++) delta += Math.abs(actual[i] - reference[i]);
+    state.reuseSolvedBoard = false;
+    renderer.render(state);
+    return { won: !!board.won, reused, released: !renderer._solved, meanDelta: delta / actual.length };
+  });
+  // Alpha compositing the transparent board can round individual channels differently.
+  addCheck(suite, 'large celebration reuses and releases the solved board with matching pixels',
+    layer.won && layer.reused && layer.released && layer.meanDelta < 1, layer);
 
   suite.viewport = viewport;
   suite.metrics = {

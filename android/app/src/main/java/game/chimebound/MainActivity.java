@@ -19,10 +19,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import org.json.JSONObject;
 
@@ -82,12 +79,7 @@ public class MainActivity extends Activity {
         @Override public WebResourceResponse shouldInterceptRequest(WebView view,WebResourceRequest request) {
             if(request.getUrl().toString().equals(ORIGIN)) {
                 try {
-                    // The shell script has to run before the game reads its save.
-                    String html=asset("chimebound.html");
-                    int head=html.indexOf("<head>")+"<head>".length();
-                    html=html.substring(0,head)+"<script>"+asset("native-shell.js")+"</script>"+html.substring(head);
-                    return new WebResourceResponse("text/html","utf-8",
-                        new ByteArrayInputStream(html.getBytes(StandardCharsets.UTF_8)));
+                    return new WebResourceResponse("text/html","utf-8",getAssets().open("chimebound.html"));
                 } catch(IOException e) { throw new IllegalStateException("The game file is missing",e); }
             }
             // Everything else is inline. Answer locally so nothing can reach the network.
@@ -104,15 +96,6 @@ public class MainActivity extends Activity {
             // Android may reclaim the page's memory in the background. Progress is already saved.
             recreate();
             return true;
-        }
-    }
-
-    private String asset(String name) throws IOException {
-        try(InputStream in=getAssets().open(name)) {
-            ByteArrayOutputStream out=new ByteArrayOutputStream(Math.max(8192,in.available()));
-            byte[] buffer=new byte[65536];
-            for(int n;(n=in.read(buffer))>0;) out.write(buffer,0,n);
-            return new String(out.toByteArray(),StandardCharsets.UTF_8);
         }
     }
 

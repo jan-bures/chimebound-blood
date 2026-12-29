@@ -402,11 +402,18 @@ function setFont(ctx, size, font) {
   else ctx.font = `normal ${size}px ${font}`;
 }
 
+// Clues share a handful of fonts. Measure each once per frame so zooming
+// doesn't retain a growing collection of fractional font sizes.
+const baselineOffsets = new Map();
 function verticalBaseline(ctx, size, y) {
-  const m = ctx.measureText('Mg');
-  const asc = m.fontBoundingBoxAscent, desc = m.fontBoundingBoxDescent;
-  if (Number.isFinite(asc) && Number.isFinite(desc)) return y + (asc - desc) / 2;
-  return y + size * 0.34;
+  const key = ctx.font;
+  let offset = baselineOffsets.get(key);
+  if (offset === undefined) {
+    const { fontBoundingBoxAscent: asc, fontBoundingBoxDescent: desc } = ctx.measureText('Mg');
+    offset = Number.isFinite(asc) && Number.isFinite(desc) ? (asc - desc) / 2 : size * 0.34;
+    baselineOffsets.set(key, offset);
+  }
+  return y + offset;
 }
 
 function fill(ctx, color) {
@@ -915,7 +922,7 @@ function buildCelebrationFallback(scene, elapsed, resolution, width, height, lay
 function getCelebrationFrame(env) {
   const { core, geom, scene, now, state } = env;
   const cel = state.celebration && typeof state.celebration === 'object' ? state.celebration : {};
-  const won = state.won ?? state.winAt ?? state.wonAt;
+  const won = typeof state.won === 'number' ? state.won : state.winAt ?? state.wonAt;
   const elapsed = cel.elapsedMs ?? state.finish?.elapsedMs ?? (won != null ? now - won : null);
   if (elapsed == null || !(elapsed >= 0)) return null;
   const resolution = [state.resolution, cel.resolutionMs, state.finish?.resolutionMs, state.resolutionMs, env.score?.resolutionMs, state.score?.resolutionMs]
@@ -1230,8 +1237,7 @@ function drawPuzzle(ctx, env) {
   // 1. Grid edges, blocked-side fade, and manual crosses.
   {
     const batches = new Map();
-    const add = (x1, y1, x2, y2, color, width) => {
-      const key = `${color}|${width}`;
+    const add = (key, x1, y1, x2, y2, color, width) => {
       let b = batches.get(key);
       if (!b) { b = { color, width, segs: [] }; batches.set(key, b); }
       b.segs.push(x1, y1, x2, y2);
@@ -1243,12 +1249,12 @@ function drawPuzzle(ctx, env) {
       const x = px[u], y = py[u], tx = px[v], ty = py[v];
       const dim = fade && eBlocked[e];
       const inkLine = done ? withAlpha(colors.gridInt, 0.21) : dim ? withAlpha(colors.gridInt, 0.33) : colors.gridInt;
-      add(x, y, tx, ty, inkLine, Math.min(dim ? 0.95 : 1.35, spacing * 0.055));
+      add(dim ? 1 : 0, x, y, tx, ty, inkLine, Math.min(dim ? 0.95 : 1.35, spacing * 0.055));
       if (eMark[e] === MARK_CROSS && !done) {
         const mx = (x + tx) / 2, my = (y + ty) / 2, d = Math.min(4.5, spacing * 0.15);
         const ink = withAlpha(colors.dotsInt, fade ? 0.51 : 0.78);
         const cw = Math.min(1.7, spacing * 0.07);
-        add(mx - d, my - d, mx + d, my + d, ink, cw);
+        add(2, mx - d, my - d, mx + d, my + d, ink, cw);
         add(mx + d, my - d, mx - d, my + d, ink, cw);
       }
     }
@@ -1259,6 +1265,9 @@ function drawPuzzle(ctx, env) {
   for (let i = 0; i < fCount; i++) {
     const clue = fClue[i];
     if (clue === CLUE_BLANK) continue;
+    const x = cx + panX + (fCx[i] - geom.boardWidth / 2) * scale;
+    const y = cy + panY + (fCy[i] - geom.boardHeight / 2) * scale;
+    if (x < clipL - 20 || x > clipR + 20 || y < clipT - 20 || y > clipB + 20) continue;
     const start = fOff ? fOff[i] : 0, end = fOff ? fOff[i + 1] : 0;
     const len = end - start;
     let lines = 0;
@@ -1269,9 +1278,6 @@ function drawPuzzle(ctx, env) {
     const s = clue === CLUE_EVEN ? 'E' : clue === CLUE_ODD ? 'O' : String(clue);
     let color = (bad && warnings) ? COLORS.RED : (full && (lines > 0 || done)) ? COLORS.GOLD : (clue < 0 ? COLORS.MINT : COLORS.CREAM);
     if (fade && !done && !bad && clue >= 0 && full) color = withAlpha(color, 0.68);
-    const x = cx + panX + (fCx[i] - geom.boardWidth / 2) * scale;
-    const y = cy + panY + (fCy[i] - geom.boardHeight / 2) * scale;
-    if (x < clipL - 20 || x > clipR + 20 || y < clipT - 20 || y > clipB + 20) continue;
     const fontSize = Math.min(Math.min(28, size), 1.2 * fClearance[i] * scale);
     const drawColor = done ? withAlpha(color, 0.45) : color;
     label(ctx, s, x, y, fontSize, drawColor, clue < 0 ? FONT_MED : FONT_SANS);
@@ -1288,7 +1294,7 @@ function drawPuzzle(ctx, env) {
 
   // Vertex tints are derived from per-edge tint (eTint[e] == tint[a[e]]).
   let vertexTint = null;
-  if (eTint && eTint.length >= vCount && eTint.length >= eCount) {
+  if (!done && eTint && eTint.length >= vCount && eTint.length >= eCount) {
     vertexTint = new Int8Array(vCount).fill(-1);
     for (let e = 0; e < eCount; e++) {
       if (eMark[e] !== MARK_LINE) continue;
@@ -1299,7 +1305,7 @@ function drawPuzzle(ctx, env) {
       if (vertexTint[v] < 0) vertexTint[v] = t;
     }
   }
-  const tintOfEdge = (e, u) => {
+  const tintOfEdge = (e) => {
     if (!eTint || eTint.length < eCount) return 0;
     const t = eTint[e];
     if (t >= 0) return t % 6;
@@ -1311,26 +1317,32 @@ function drawPuzzle(ctx, env) {
     return t >= 0 ? t % 6 : 0;
   };
 
-  // 3. Drawn loop lines (4 glow layers, colored by connected path tint).
+  // 3. Build the visible path once per tint and reuse it for all four strokes.
+  const paths = new Map();
+  for (let e = 0; e < eCount; e++) {
+    if (eMark[e] !== MARK_LINE) continue;
+    const u = ea[e], v = eb[e];
+    if (outside(u, v)) continue;
+    const tint = warnings && eClosure?.[e] ? -1 : done ? 0 : tintOfEdge(e);
+    let path = paths.get(tint);
+    if (!path) {
+      path = new Path2D();
+      paths.set(tint, path);
+    }
+    path.moveTo(px[u], py[u]);
+    path.lineTo(px[v], py[v]);
+  }
   for (let layer = 3; layer >= 0; layer--) {
-    const width = weight * (layer === 3 ? 4 : layer === 2 ? 2.4 : layer === 1 ? 1.15 : 0.72);
-    const batches = new Map();
-    for (let e = 0; e < eCount; e++) {
-      if (eMark[e] !== MARK_LINE) continue;
-      const u = ea[e], v = eb[e];
-      if (outside(u, v)) continue;
-      const tint = done ? 0 : tintOfEdge(e, u);
-      const closure = warnings && eClosure && eClosure[e];
-      const edge = closure ? 0xffef3649 : COLORS.PATH_EDGE[tint];
+    ctx.lineWidth = weight * (layer === 3 ? 4 : layer === 2 ? 2.4 : layer === 1 ? 1.15 : 0.72);
+    for (const [tint, path] of paths) {
+      const edge = tint === -1 ? 0xffef3649 : COLORS.PATH_EDGE[tint];
       const col = layer === 3 ? withAlpha(edge, 0.065)
         : layer === 2 ? withAlpha(edge, 0.16)
           : layer === 1 ? edge
-            : closure ? COLORS.RED : COLORS.PATH_LIGHT[tint];
-      let b = batches.get(col);
-      if (!b) { b = { color: col, width, segs: [] }; batches.set(col, b); }
-      b.segs.push(px[u], py[u], px[v], py[v]);
+            : tint === -1 ? COLORS.RED : COLORS.PATH_LIGHT[tint];
+      ctx.strokeStyle = rgba(col);
+      ctx.stroke(path);
     }
-    strokeBatched(ctx, batches);
   }
 
   // 4. Conflict "!" markers on premature closures.
@@ -1422,7 +1434,43 @@ function drawPuzzle(ctx, env) {
     }
   }
 
-  // 8. Hint / nudge target pulse.
+  // 8. Edge-of-viewport wayfinders when zoomed/panned.
+  const atHome = Math.abs(geom.zoom - geom.layout.homeZoom) < 1e-4 && Math.abs(geom.panX) < 1e-4 && Math.abs(geom.panY) < 1e-4;
+  if (!done && !atHome) {
+    const left = clipL + 7, right = clipR - 7, top = clipT + 7, bot = clipB - 7;
+    let shown = 0;
+    if (warnings && fConflict) {
+      for (let f = 0; f < fCount && shown < 6; f++) {
+        if (!fConflict[f]) continue;
+        const fx = cx + panX + (fCx[f] - geom.boardWidth / 2) * scale;
+        const fy = cy + panY + (fCy[f] - geom.boardHeight / 2) * scale;
+        if (fx >= left && fx <= right && fy >= top && fy <= bot) continue;
+        dot(ctx, Math.max(left, Math.min(right, fx)), Math.max(top, Math.min(bot, fy)), 4.2, withAlpha(COLORS.RED, 0.85));
+        shown++;
+      }
+    }
+    const remaining = (Number(board.firefliesTotal) || 0) - (Number(board.firefliesLit) || 0);
+    if (remaining > 0 && remaining <= 8) {
+      for (let i = 0; i < vCount && shown < 10; i++) {
+        if (!board.vStars?.[i] || (board.vDegree?.[i] ?? 0) === 2) continue;
+        const fx = px[i], fy = py[i];
+        if (fx >= left && fx <= right && fy >= top && fy <= bot) continue;
+        diamond(ctx, Math.max(left, Math.min(right, fx)), Math.max(top, Math.min(bot, fy)), 4.8, withAlpha(COLORS.MINT, 0.9));
+        shown++;
+      }
+    }
+  }
+
+  env.renderer._capturePulse(ctx, env);
+  drawPulse(ctx, env);
+}
+
+function drawPulse(ctx, env) {
+  const { board, colors, geom, complete: done, motion, now, state } = env;
+  const { px, py, spacing, scale, cx, panX, cy, panY } = geom;
+  const { ea, eb, fCx, fCy, fClearance } = board;
+  const eCount = board.eCount ?? ea.length;
+  // 9. Hint / nudge target pulse.
   const nudge = state.nudge ?? state.activeNudge;
   if (nudge && !done) {
     const nudgeAt = nudge.at ?? state.nudgeAt ?? now;
@@ -1450,7 +1498,7 @@ function drawPuzzle(ctx, env) {
     }
   }
 
-  // 9. Living Solve edit flash pulse.
+  // 10. Living Solve edit flash pulse.
   const flash = readFlash(state);
   if (motion && flash.edge >= 0 && flash.edge < eCount && now - flash.at < 580) {
     const u = ea[flash.edge], v = eb[flash.edge];
@@ -1468,33 +1516,6 @@ function drawPuzzle(ctx, env) {
       ring(ctx, mx, my, Math.max(2, 12 * (1 - t)), withAlpha(COLORS.GRAY, 0.55 * (1 - t)), 1.3);
     }
   }
-
-  // 10. Edge-of-viewport wayfinders when zoomed/panned.
-  const atHome = Math.abs(geom.zoom - geom.layout.homeZoom) < 1e-4 && Math.abs(geom.panX) < 1e-4 && Math.abs(geom.panY) < 1e-4;
-  if (!done && !atHome) {
-    const left = clipL + 7, right = clipR - 7, top = clipT + 7, bot = clipB - 7;
-    let shown = 0;
-    if (warnings && fConflict) {
-      for (let f = 0; f < fCount && shown < 6; f++) {
-        if (!fConflict[f]) continue;
-        const fx = cx + panX + (fCx[f] - geom.boardWidth / 2) * scale;
-        const fy = cy + panY + (fCy[f] - geom.boardHeight / 2) * scale;
-        if (fx >= left && fx <= right && fy >= top && fy <= bot) continue;
-        dot(ctx, Math.max(left, Math.min(right, fx)), Math.max(top, Math.min(bot, fy)), 4.2, withAlpha(COLORS.RED, 0.85));
-        shown++;
-      }
-    }
-    const remaining = (Number(board.firefliesTotal) || 0) - (Number(board.firefliesLit) || 0);
-    if (remaining > 0 && remaining <= 8) {
-      for (let i = 0; i < vCount && shown < 10; i++) {
-        if (!board.vStars?.[i] || (board.vDegree?.[i] ?? 0) === 2) continue;
-        const fx = px[i], fy = py[i];
-        if (fx >= left && fx <= right && fy >= top && fy <= bot) continue;
-        diamond(ctx, Math.max(left, Math.min(right, fx)), Math.max(top, Math.min(bot, fy)), 4.8, withAlpha(COLORS.MINT, 0.9));
-        shown++;
-      }
-    }
-  }
 }
 
 // ---------------------------------------------------------------- finish traveling light
@@ -1505,7 +1526,7 @@ function drawCelebrate(ctx, env) {
   const winRoute = board.winRoute;
   if (!winRoute || winRoute.length < 2) return;
   const n = winRoute.length - 1;
-  const won = state.won ?? state.winAt ?? state.wonAt;
+  const won = typeof state.won === 'number' ? state.won : state.winAt ?? state.wonAt;
   const finish = state.finish && typeof state.finish === 'object' ? state.finish : {};
   const cel = state.celebration && typeof state.celebration === 'object' ? state.celebration : {};
   const elapsed = finish.elapsedMs ?? cel.elapsedMs ??
@@ -1795,18 +1816,15 @@ export class ChimeboundRenderer {
     const ctxOptions = this.options.ctxAlpha === true ? undefined : { alpha: false };
     this.ctx = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('2d', ctxOptions) : null;
     this.prints = new Array(10).fill(null);
-    this._printLoading = new Set();
-    this._printTried = new Set();
-    this._printAttempted = new Set();
-    this._printDevAttempts = new Array(10).fill(0);
-    this._lastPrintCheck = -Infinity;
+    this._printScene = -1;
+    this._printRequest = 0;
+    this._pulse = null;
     this._scoreCache = null;
     this._scoreCacheKey = null;
     this.lastGeometry = null;
     this.lastLayout = null;
     this.lastState = null;
     this._backing = { w: 0, h: 0 };
-    this._ensurePrints();
   }
 
   setCore(core) {
@@ -1817,21 +1835,14 @@ export class ChimeboundRenderer {
 
   setPrints(prints) {
     this.options.prints = prints;
-    this.prints = new Array(10).fill(null);
-    this._printLoading.clear();
-    this._printTried.clear();
-    this._printAttempted.clear();
-    this._printDevAttempts.fill(0);
-    this._ensurePrints();
+    this.refreshPrints();
   }
 
   refreshPrints() {
-    this.prints = new Array(10).fill(null);
-    this._printLoading.clear();
-    this._printTried.clear();
-    this._printAttempted.clear();
-    this._printDevAttempts.fill(0);
-    this._ensurePrints();
+    this._printScene = -1;
+    this._printRequest++;
+    this.prints.fill(null);
+    if (this.lastState) this._ensurePrint(this.lastState.scene ?? this.lastState.vista ?? 0);
   }
 
   /** Returns the baked print canvas/image for a scene (or null while loading). */
@@ -1841,96 +1852,37 @@ export class ChimeboundRenderer {
     return p.baked || p.image || null;
   }
 
-  _ensurePrints() {
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (now - this._lastPrintCheck < 250) return;
-    this._lastPrintCheck = now;
+  _ensurePrint(scene) {
+    if (scene === this._printScene) return;
+    this._printScene = scene;
+    const request = ++this._printRequest;
+    this.prints.fill(null);
     let prints = this.options.prints;
     if (typeof prints === 'function') {
       try { prints = prints(); } catch { prints = null; }
     }
-    if (!prints && typeof window !== 'undefined') {
-      const assets = window.__CHIMEBOUND_ASSETS__;
-      if (assets && assets.prints) prints = assets.prints;
-    }
-    if (prints) {
-      for (let scene = 0; scene < 10; scene++) {
-        const slot = this.prints[scene];
-        if (slot && (slot.ready || slot.loading)) continue;
-        let src = Array.isArray(prints) ? prints[scene] : (prints[scene] ?? prints[String(scene)]);
-        if (!src && typeof prints === 'object') {
-          src = prints[SCENE_SLUGS[scene]] ?? prints[String(scene)] ?? null;
-        }
-        if (src) this._loadPrint(scene, src);
-      }
-    }
-    // Dev mode: try conventional asset paths only for scenes still missing.
-    const base = this.options.printsBase;
-    if (base != null) {
-      for (let scene = 0; scene < 10; scene++) {
-        const slot = this.prints[scene];
-        if (slot && (slot.ready || slot.loading)) continue;
-        if (this._printDevAttempts[scene] < 2) {
-          const candidates = [
-            `${String(base).replace(/\/$/, '')}/${scene}.webp`,
-            `${String(base).replace(/\/$/, '')}/${SCENE_SLUGS[scene]}.webp`,
-          ];
-          const next = candidates[this._printDevAttempts[scene]++];
-          if (next) this._loadPrint(scene, next);
-        }
-      }
-    } else if (!prints && !(typeof window !== 'undefined' && window.__CHIMEBOUND_ASSETS__)) {
-      for (let scene = 0; scene < 10; scene++) {
-        const slot = this.prints[scene];
-        if (slot && (slot.ready || slot.loading)) continue;
-        if (this._printDevAttempts[scene] < 2) {
-          const candidates = [
-            `assets/prints/${scene}.webp`,
-            `assets/prints/${SCENE_SLUGS[scene]}.webp`,
-          ];
-          const next = candidates[this._printDevAttempts[scene]++];
-          if (next) this._loadPrint(scene, next);
-        }
-      }
-    }
-  }
-
-  _loadPrint(scene, src) {
-    if (scene < 0 || scene > 9) return;
-    if (this._printLoading.has(scene)) return;
-    if (src && typeof src === 'object' && src.image) src = src.image;
-    if (src && typeof src === 'object' && (src.src || src.url)) src = src.src || src.url;
-    if (src && typeof src === 'object') {
-      // Image / ImageBitmap / canvas already loaded.
-      const img = src;
-      if (typeof img.complete === 'boolean' && !img.complete) {
-        this._printLoading.add(scene);
-        img.addEventListener?.('load', () => { this._printLoading.delete(scene); this._bakePrint(scene, img); }, { once: true });
-        img.addEventListener?.('error', () => { this._printLoading.delete(scene); this._printTried.add(scene); }, { once: true });
-        return;
-      }
-      if (typeof img.complete === 'boolean' && img.complete && !(img.naturalWidth || img.width)) return;
-      this._bakePrint(scene, img);
+    prints ??= globalThis.__CHIMEBOUND_ASSETS__?.prints;
+    const entry = prints?.[scene] ?? prints?.[SCENE_SLUGS[scene]];
+    const source = entry?.image ?? entry;
+    const ready = (img) => {
+      if (request === this._printRequest) this._bakePrint(scene, img);
+    };
+    if (source && typeof source === 'object' && !source.url && !source.src) {
+      if (source.complete === false) source.addEventListener?.('load', () => ready(source), { once: true });
+      else ready(source);
       return;
     }
-    if (typeof src !== 'string' || !src) return;
     if (typeof Image === 'undefined') return;
-    const key = `${scene}|${src}`;
-    if (this._printAttempted.has(key)) return;
-    this._printAttempted.add(key);
-    this._printLoading.add(scene);
+    const base = String(this.options.printsBase ?? 'assets/prints').replace(/\/$/, '');
+    const urls = source ? [source.url || source.src || source]
+      : [base + '/' + scene + '.webp', base + '/' + SCENE_SLUGS[scene] + '.webp'];
     const img = new Image();
     img.decoding = 'async';
-    img.onload = () => {
-      this._printLoading.delete(scene);
-      this._bakePrint(scene, img);
-    };
+    img.onload = () => ready(img);
     img.onerror = () => {
-      this._printLoading.delete(scene);
-      this._printTried.add(scene);
-      this._lastPrintCheck = -Infinity;
+      if (urls.length && request === this._printRequest) img.src = urls.shift();
     };
-    img.src = src;
+    img.src = urls.shift();
   }
 
   _bakePrint(scene, img) {
@@ -1959,7 +1911,7 @@ export class ChimeboundRenderer {
         }
       }
     } catch { baked = null; }
-    this.prints[scene] = { ready: true, image: img, baked, width: iw, height: ih };
+    this.prints[scene] = { ready: true, image: baked ? null : img, baked, width: iw, height: ih };
     this.options.onPrintReady?.(scene);
   }
 
@@ -2049,18 +2001,120 @@ export class ChimeboundRenderer {
    * @param {object} state
    * @returns {object|null} computed geometry
    */
+  // Keep the pixels under a stationary tap or hint. A full render invalidates
+  // this patch on every board, camera, hover, palette or layout change.
+  _capturePulse(ctx, env) {
+    const { state, geom, board } = env;
+    const edge = state.pulseEdge;
+    if (!(edge >= 0 && edge < board.ea.length) || typeof document === 'undefined') return;
+    const u = board.ea[edge], v = board.eb[edge];
+    const scale = ctx.getTransform().a;
+    const mx = (geom.px[u] + geom.px[v]) / 2;
+    const my = (geom.py[u] + geom.py[v]) / 2;
+    // The largest hint ring has a 26 * 1.26 display-unit radius.
+    const radius = state.nudge ? 36 : 26;
+    const x = Math.max(0, Math.floor((mx - radius) * scale));
+    const y = Math.max(0, Math.floor((my - radius) * scale));
+    const w = Math.min(this.canvas.width, Math.ceil((mx + radius) * scale)) - x;
+    const h = Math.min(this.canvas.height, Math.ceil((my + radius) * scale)) - y;
+    if (w <= 0 || h <= 0) return;
+    const patch = this._patch ??= document.createElement('canvas');
+    if (patch.width !== w) patch.width = w;
+    if (patch.height !== h) patch.height = h;
+    const copy = patch.getContext('2d');
+    if (!copy) return;
+    copy.drawImage(this.canvas, x, y, w, h, 0, 0, w, h);
+    this._pulse = { x, y, w, h, scale, env };
+  }
+
+  redrawPulse(now) {
+    if (!this._pulse) return false;
+    const { x, y, w, h, scale, env } = this._pulse;
+    const { geom, state } = env;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.resetTransform();
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+    ctx.drawImage(this._patch, x, y);
+    ctx.scale(scale, scale);
+    ctx.beginPath();
+    ctx.rect(geom.clipL, geom.clipT, geom.viewport, geom.boardBottom - geom.boardTop);
+    ctx.clip();
+    env.now = now;
+    drawPulse(ctx, env);
+    ctx.restore();
+    // Hover is drawn outside the board clip on a full render as well.
+    if (state.hoverEdge >= 0 && !env.complete) {
+      ctx.save();
+      ctx.resetTransform();
+      ctx.beginPath();
+      ctx.rect(x, y, w, h);
+      ctx.clip();
+      ctx.scale(scale, scale);
+      drawHover(ctx, env, state.hoverEdge);
+      ctx.restore();
+    }
+    return true;
+  }
+
+  releaseSolvedBoard() {
+    this._solved = null;
+  }
+
+  // Particles pass behind the puzzle and the traveling light passes over it.
+  // Cache only the transparent middle layer during a stationary celebration.
+  _drawBoard(ctx, env) {
+    const { state, board, geom, complete } = env;
+    if (!state.reuseSolvedBoard || !complete || board.eCount < 300 || typeof document === 'undefined') {
+      this.releaseSolvedBoard();
+      drawPuzzle(ctx, env);
+      return;
+    }
+    const scale = ctx.getTransform().a;
+    const x = Math.floor(geom.clipL * scale);
+    const y = Math.floor(geom.clipT * scale);
+    const width = Math.ceil(geom.clipR * scale) - x;
+    const height = Math.ceil(geom.clipB * scale) - y;
+    // Bound the temporary surface to 16 MiB even on very large displays.
+    if (width <= 0 || height <= 0 || width * height > 4 * 1024 * 1024) {
+      this.releaseSolvedBoard();
+      drawPuzzle(ctx, env);
+      return;
+    }
+    let layer = this._solved;
+    if (!layer || layer.width !== width || layer.height !== height) {
+      layer = document.createElement('canvas');
+      layer.width = width;
+      layer.height = height;
+      const surface = layer.getContext('2d');
+      if (!surface) return drawPuzzle(ctx, env);
+      surface.setTransform(scale, 0, 0, scale, -x, -y);
+      surface.lineCap = surface.lineJoin = 'round';
+      if ('textRendering' in surface) surface.textRendering = 'geometricPrecision';
+      drawPuzzle(surface, env);
+      this._solved = layer;
+    }
+    ctx.save();
+    ctx.resetTransform();
+    ctx.drawImage(layer, x, y);
+    ctx.restore();
+  }
+
   render(state = {}) {
     if (!this.canvas || !this.ctx) return null;
     const ctx = this.ctx;
     const { cssW, cssH } = this._getCssSize(state);
     if (!(cssW > 0 && cssH > 0)) return null;
     const dpr = this._resizeBackingStore(cssW, cssH);
-    this._ensurePrints();
     const core = state.core || this.core;
     const board = state.board || state.boardView || (core && typeof core.getBoardView === 'function' ? core.getBoardView() : null);
     const complete = typeof state.complete === 'boolean' ? state.complete
       : typeof state.solved === 'boolean' ? state.solved : isBoardWon(board);
     const scene = clampInt(state.scene ?? state.vista ?? (board && board.scene != null ? board.scene : 0), 0, 9);
+    this._ensurePrint(scene);
+    this._pulse = null;
     const settings = state.settings || state.prefs || state;
     const motion = settings.motion !== false;
     const warnings = settings.warnings !== false;
@@ -2100,6 +2154,7 @@ export class ChimeboundRenderer {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
     ctx.setTransform(dpr * geom.unit, 0, 0, dpr * geom.unit, 0, 0);
+    baselineOffsets.clear();
     textUnit = geom.unit;
     thinText = 0.28 * clamp(2 - ((typeof window !== 'undefined' && window.devicePixelRatio) || 1), 0, 1);
     if ('textRendering' in ctx) ctx.textRendering = 'geometricPrecision'; // Windows otherwise snaps letters to pixels.
@@ -2127,7 +2182,7 @@ export class ChimeboundRenderer {
     ctx.beginPath();
     ctx.rect(geom.clipL, geom.clipT, geom.viewport, geom.boardBottom - geom.boardTop);
     ctx.clip();
-    drawPuzzle(ctx, env);
+    this._drawBoard(ctx, env);
     ctx.restore();
 
     if (complete && motion && !panelOpen) drawCelebrate(ctx, { ...env, score });
@@ -2166,6 +2221,10 @@ export class ChimeboundRenderer {
   }
 
   destroy() {
+    this._printRequest++;
+    this._pulse = null;
+    this._patch = null;
+    this.releaseSolvedBoard();
     this.prints = [];
     this.lastGeometry = null;
     this.lastState = null;

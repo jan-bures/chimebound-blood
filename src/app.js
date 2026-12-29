@@ -96,10 +96,10 @@ export class ChimeboundApp {
     this.celebrationActive = false;
 
     this.dirty = true;
-    this.rafId = 0;
+    this.rafId = null;
+    this._frame = (now) => this._renderFrame(now);
+    this._cameraTimer = null;
     this.lastFrameMs = 0;
-    this.lastInteractionMs = performance.now();
-    this.isIdle = false;
     this.desktop = typeof window !== 'undefined'
       ? (window.innerWidth >= 760 || !!(window.matchMedia && window.matchMedia('(pointer: fine)').matches))
       : true;
@@ -116,6 +116,7 @@ export class ChimeboundApp {
 
     this.renderer = new ChimeboundRenderer(this.canvas, this.core, {
       drawCompactCaption: false,
+      onPrintReady: (scene) => { if (scene === this.scene) this.requestRender(); },
       ctxAlpha: true, // An opaque canvas gets coloured ClearType fringes on Windows.
     });
 
@@ -128,12 +129,13 @@ export class ChimeboundApp {
     });
 
     this.input = new ChimeboundInput(this.canvas, this.core, {
-      getState: () => this._buildRenderState(performance.now()),
+      getState: () => ({ desktop: this.desktop, controlsHidden: this.controlsHidden }),
       getCam: () => this.cam,
       getBoard: () => this.board,
       isPanelOpen: () => this.panelOpen,
       isComplete: () => !!(this.board && this.board.won),
       keyboard: true,
+      getSettings: () => ({ motion: this.storage.getMotion(), haptics: this.storage.getHaptics(), swipeDraw: this.storage.getSwipeDraw() }),
       requestRender: () => this.requestRender(),
       onUserGesture: () => this._handleUserGesture(),
       onHover: (edge) => {
@@ -147,9 +149,9 @@ export class ChimeboundApp {
         this.cam.x = cam.x;
         this.cam.y = cam.y;
         this.cam.zoom = cam.zoom;
-        this._markInteracted();
-        this._persistCameraView();
-        this._syncUI();
+        // Pointer events can arrive much faster than the display refreshes.
+        clearTimeout(this._cameraTimer);
+        this._cameraTimer = setTimeout(() => this._persistCameraView(), 150);
         this.requestRender();
       },
       onTapEdge: (edge, mode) => this._handleEdgeTap(edge, mode),
@@ -176,10 +178,18 @@ export class ChimeboundApp {
       this._handleResize();
     });
 
+    window.addEventListener('pagehide', () => this._flushCamera());
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
-        this._persistCameraView();
-        this.audio?.pause?.();
+        this._flushCamera();
+        if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+        this.lastFrameMs = 0;
+        this.audio.pause();
+        this.renderer.releaseSolvedBoard();
+        this._stopFinishPlayback();
+        this.ui.setMusicPreviewPlaying(false);
+        this._syncUI();
       } else {
         this.audio?.resume?.();
         this.requestRender();
@@ -192,32 +202,16 @@ export class ChimeboundApp {
 
     // Expose deterministic QA & debugging handle
     this._exposeDiagnostics();
-
-    // Start render loop
-    this._startLoop();
   }
 
   _handleUserGesture() {
-    this._markInteracted();
-    if (this.audio && !this.audio.isUnlocked()) {
-      this.audio.unlock({ waitAll: false }).then(() => {
-        this.audio.setAmbience(this.scene);
-      }).catch(() => {});
-    }
+    this.ui.markInteracted();
+    if (this.audio.needsUnlock()) this.audio.unlock({ waitAll: false }).catch(() => {});
   }
 
   /** Light tap feedback in the Android app. The website stays silent. */
   _tick() {
     if (this.storage.getHaptics()) window.ChimeboundNative?.haptic?.();
-  }
-
-  _markInteracted() {
-    this.lastInteractionMs = performance.now();
-    if (this.isIdle) {
-      this.isIdle = false;
-      this.ui?.update({ idle: false });
-    }
-    this.ui?.markInteracted?.();
   }
 
   _getEffectiveStyle() {
@@ -233,6 +227,7 @@ export class ChimeboundApp {
   }
 
   _loadMode(targetMode, { advance = false } = {}) {
+    this._flushCamera();
     this._stopFinishPlayback();
     this.viewingKeepsake = false;
     this.keepsakeStyle = null;
@@ -315,6 +310,7 @@ export class ChimeboundApp {
   }
 
   _startFreePuzzle(config) {
+    this._flushCamera();
     this._stopFinishPlayback();
     this.viewingKeepsake = false;
     this.keepsakeStyle = null;
@@ -351,6 +347,7 @@ export class ChimeboundApp {
   }
 
   _openKeepsake(k) {
+    this._flushCamera();
     this._stopFinishPlayback();
     this.viewingKeepsake = true;
     this.keepsakeStyle = k.style;
@@ -385,6 +382,8 @@ export class ChimeboundApp {
     this.original = !!original;
     this.scene = clamp(scene, 0, 9);
     this.flash = null;
+    this.bloomAt = this.fireflyAt = 0;
+    this.fireflyVertex = -1;
     this.nudge = null;
     this.hoverEdge = -1;
 
@@ -435,9 +434,7 @@ export class ChimeboundApp {
     const colors = this.core.sceneColors(this.scene);
     this.ui.applyPalette(colors);
     document.body.style.background = colors.ground;
-    if (this.audio && this.audio.isUnlocked()) {
-      this.audio.setAmbience(this.scene);
-    }
+    this.audio.setAmbience(this.scene);
 
     if (!this.viewingKeepsake) {
       this._persistPuzzleState();
@@ -477,9 +474,7 @@ export class ChimeboundApp {
       this.audio.playTapCues(res.cues);
     }
 
-    if (!this.viewingKeepsake) {
-      this._persistPuzzleState();
-    }
+    if (!this.viewingKeepsake) this._persistPuzzleState();
 
     if (res.won) {
       this._onPuzzleSolved();
@@ -524,7 +519,6 @@ export class ChimeboundApp {
   _onPuzzleSolved() {
     if (!this.viewingKeepsake) {
       this.storage.clearView(this.mode);
-      this._persistPuzzleState();
     }
     // Smoothly return camera to home fit so the full header & celebration shine
     const homeGeom = this.renderer.getGeometry(this._buildRenderState(performance.now()));
@@ -544,10 +538,9 @@ export class ChimeboundApp {
     this.finishDurationMs = (this.score.resolutionMs || 0) + 180 + 1500;
 
     if (this.audio) {
-      this.audio.playFinish(this.score, {
+      this.finishPlaying = this.audio.playFinish(this.score, {
         onStep: (stepIdx) => {
           this.finishStep = stepIdx;
-          this.requestRender();
         },
         onEnd: () => {
           this.finishPlaying = false;
@@ -571,6 +564,7 @@ export class ChimeboundApp {
     this.celebrationActive = false;
     this.finishStep = -1;
     this.audio?.stopFinish?.();
+    if (this.board) this.requestRender();
   }
 
   _handleUndo() {
@@ -622,6 +616,7 @@ export class ChimeboundApp {
     this._tick();
     const mark = n ? n.mark : (this.board.eSolution[edge] === 1 ? ABI.MARK_LINE : ABI.MARK_EMPTY);
     const tier = n ? n.tier : 1;
+    this.flash = null;
     this.nudge = {
       edge,
       mark,
@@ -673,8 +668,7 @@ export class ChimeboundApp {
     this.requestRender();
   }
 
-  _isAtHome() {
-    const geom = this.renderer?.getGeometry?.(this._buildRenderState(performance.now()));
+  _isAtHome(geom = this.renderer.getGeometry(this._buildRenderState(performance.now()))) {
     const homeZoom = geom?.layout?.homeZoom ?? 1;
     return Math.abs(this.cam.x) < 1.5 && Math.abs(this.cam.y) < 1.5 && Math.abs(this.cam.zoom - homeZoom) < 0.03;
   }
@@ -683,7 +677,7 @@ export class ChimeboundApp {
     this._handleUserGesture();
     const geom = this.renderer?.getGeometry?.(this._buildRenderState(performance.now()));
     const homeZoom = geom?.layout?.homeZoom ?? 1;
-    if (this._isAtHome()) {
+    if (this._isAtHome(geom)) {
       // Large boards need more than a fixed step before single sides are easy to hit.
       const spacing = (geom?.baseScale ?? 0) * (this.board?.typical ?? 0);
       this._animateCameraTo(0, 0, Math.min(MAX_ZOOM, Math.max(homeZoom * 2.2, 2.2, spacing > 0 ? 50 / spacing : 0)));
@@ -755,7 +749,13 @@ export class ChimeboundApp {
     });
   }
 
+  _flushCamera() {
+    if (this._cameraTimer !== null) this._persistCameraView();
+  }
+
   _persistCameraView() {
+    clearTimeout(this._cameraTimer);
+    this._cameraTimer = null;
     if (this.viewingKeepsake || !this.board || this.board.won) return;
     if (this._isAtHome()) {
       this.storage.clearView(this.mode);
@@ -886,7 +886,9 @@ export class ChimeboundApp {
       onVolumeChange: (channel, value, { commit } = {}) => {
         this._handleUserGesture();
         this.storage.setVolume(channel, value);
-        this.audio?.setVolume?.(channel, value);
+        this.audio.setVolume(channel, value);
+        if (!this.audio.finishPlaying) this.finishPlaying = false;
+        if (!this.audio.previewPlaying) this.ui.setMusicPreviewPlaying(false);
         if (commit) this.storage.saveVolumes();
         this._syncUI();
       },
@@ -932,9 +934,9 @@ export class ChimeboundApp {
     return 'FREE PLAY';
   }
 
-  _syncUI() {
+  _syncUI(geom = null) {
     if (!this.ui || !this.board) return;
-    const geom = this.renderer.getGeometry(this._buildRenderState(performance.now()));
+    geom ??= this.renderer.getGeometry(this._buildRenderState(performance.now()));
     const compactCaption = !!(geom && geom.layout && geom.layout.compactCaption);
     const dailyState = this.storage.getDailyState();
     const freeSave = this.storage.getSave(MODES.FREE);
@@ -955,7 +957,7 @@ export class ChimeboundApp {
       solved: this.board.won,
       undoLen: this.board.undoLen,
       redoLen: this.board.redoLen,
-      atHome: this._isAtHome(),
+      atHome: this._isAtHome(geom),
       compactCaption,
       hints: this.board.hints,
       sides: this.score ? this.score.edgeCount : 0,
@@ -963,7 +965,6 @@ export class ChimeboundApp {
       zen: this.zenTarget > 0.5,
       ready: true,
       musicPlaying: this.finishPlaying,
-      idle: this.isIdle,
       dailySolved: dailyState.done,
       dailyInProgress: dailyState.inProgress,
       hasFreeSave: !!freeSave,
@@ -1028,79 +1029,84 @@ export class ChimeboundApp {
 
   requestRender() {
     this.dirty = true;
+    this._queueFrame();
   }
 
-  _startLoop() {
-    const tick = (now) => {
-      this.rafId = requestAnimationFrame(tick);
-      const dt = this.lastFrameMs ? Math.min(64, now - this.lastFrameMs) : 16;
-      this.lastFrameMs = now;
+  _queueFrame() {
+    if (this.rafId === null && !document.hidden) {
+      this.rafId = requestAnimationFrame(this._frame);
+    }
+  }
 
-      let animating = false;
+  _renderFrame(now) {
+    this.rafId = null;
+    if (document.hidden) return;
+    const dt = this.lastFrameMs ? Math.min(64, now - this.lastFrameMs) : 16;
+    this.lastFrameMs = now;
+    let animating = false;
 
-      // Camera smooth easing
-      if (this.camAnim) {
-        const t = clamp((now - this.camAnim.startMs) / this.camAnim.durationMs, 0, 1);
-        const e = 1 - Math.pow(1 - t, 3);
-        this.cam.x = this.camAnim.fromX + (this.camAnim.toX - this.camAnim.fromX) * e;
-        this.cam.y = this.camAnim.fromY + (this.camAnim.toY - this.camAnim.fromY) * e;
-        this.cam.zoom = this.camAnim.fromZoom + (this.camAnim.toZoom - this.camAnim.fromZoom) * e;
-        if (t >= 1) {
-          this.cam = { x: this.camAnim.toX, y: this.camAnim.toY, zoom: this.camAnim.toZoom };
-          this.camAnim = null;
-          this._persistCameraView();
-          this._syncUI();
-        } else {
-          animating = true;
-        }
-        this.dirty = true;
-      }
-
-      // Zen controls hide/show smoothing
-      if (Math.abs(this.controlsHidden - this.zenTarget) > 0.005) {
-        const step = Math.min(1, dt / 200);
-        this.controlsHidden += (this.zenTarget - this.controlsHidden) * step;
-        if (Math.abs(this.controlsHidden - this.zenTarget) <= 0.01) {
-          this.controlsHidden = this.zenTarget;
-        }
+    // Camera smooth easing
+    if (this.camAnim) {
+      const t = clamp((now - this.camAnim.startMs) / this.camAnim.durationMs, 0, 1);
+      const e = 1 - Math.pow(1 - t, 3);
+      this.cam.x = this.camAnim.fromX + (this.camAnim.toX - this.camAnim.fromX) * e;
+      this.cam.y = this.camAnim.fromY + (this.camAnim.toY - this.camAnim.fromY) * e;
+      this.cam.zoom = this.camAnim.fromZoom + (this.camAnim.toZoom - this.camAnim.fromZoom) * e;
+      if (t >= 1) {
+        this.cam = { x: this.camAnim.toX, y: this.camAnim.toY, zoom: this.camAnim.toZoom };
+        this.camAnim = null;
+        this._persistCameraView();
+      } else {
         animating = true;
+      }
+      this.dirty = true;
+    }
+
+    // Zen controls hide/show smoothing
+    if (Math.abs(this.controlsHidden - this.zenTarget) > 0.005) {
+      const step = Math.min(1, dt / 200);
+      this.controlsHidden += (this.zenTarget - this.controlsHidden) * step;
+      if (Math.abs(this.controlsHidden - this.zenTarget) <= 0.01) {
+        this.controlsHidden = this.zenTarget;
+      }
+      animating = true;
+      this.dirty = true;
+    }
+
+    const motion = this.storage.getMotion();
+    if (this.celebrationActive) {
+      const remaining = this.celebrationStartMs + (this.score?.resolutionMs || 0) + 4500 - now;
+      if ((!motion || remaining <= 0) && !this.finishPlaying) {
+        this.celebrationActive = false;
         this.dirty = true;
+      } else if (remaining > 0 && motion && !this.panelOpen) {
+        animating = true;
       }
+    }
 
-      // Active micro-effects or celebration keep frames ticking smoothly
-      if (this.celebrationActive) {
-        const elapsed = now - this.celebrationStartMs;
-        const maxWin = (this.score ? this.score.resolutionMs : 0) + 4500;
-        if (elapsed <= maxWin) {
-          animating = true;
-          this.dirty = true;
-        } else if (!this.finishPlaying) {
-          this.celebrationActive = false;
-          this.dirty = true;
-        }
+    const effects = motion && !this.panelOpen;
+    const bloom = effects && this.bloomAt > 0 && now - this.bloomAt < 700 && !this.board.won;
+    const firefly = effects && this.fireflyAt > 0 && now - this.fireflyAt < 720 && !this.board.won;
+    const pulse = effects && ((this.flash && now - this.flash.at < 580) ||
+      (this.nudge && now - this.nudge.at < 2600));
+    // A scheduled frame always paints, including the final frame that clears an effect.
+    if (this.dirty || !this.renderer.redrawPulse(now)) {
+      const state = this._buildRenderState(now);
+      // Only consecutive animation frames share the static solved layer.
+      // All input, layout and settings changes go through requestRender().
+      state.reuseSolvedBoard = !this.dirty && this.celebrationActive && effects && !pulse;
+      this.dirty = false;
+      if (pulse && !animating && !bloom && !firefly) {
+        state.pulseEdge = this.nudge?.edge ?? this.flash.edge;
       }
-
-      if (this.flash && now - this.flash.at < 450) { animating = true; this.dirty = true; }
-      if (this.bloomAt && now - this.bloomAt < 700) { animating = true; this.dirty = true; }
-      if (this.fireflyAt && now - this.fireflyAt < 800) { animating = true; this.dirty = true; }
-      if (this.nudge && now - this.nudge.at < 2600) { animating = true; this.dirty = true; }
-
-      // Toolbar idle dimming after 4.5s
-      if (!this.panelOpen && !this.isIdle && now - this.lastInteractionMs > 4500) {
-        this.isIdle = true;
-        this.ui?.update({ idle: true });
+      const geom = this.renderer.render(state);
+      if (geom && (this.ui.state.compactCaption !== geom.layout.compactCaption ||
+          this.ui.state.atHome !== this._isAtHome(geom))) {
+        this._syncUI(geom);
       }
-
-      if (this.dirty || animating) {
-        this.dirty = false;
-        const geom = this.renderer.render(this._buildRenderState(now));
-        if (geom && geom.layout && this._lastCompact !== geom.layout.compactCaption) {
-          this._lastCompact = geom.layout.compactCaption;
-          this._syncUI();
-        }
-      }
-    };
-    this.rafId = requestAnimationFrame(tick);
+    }
+    if (animating || bloom || firefly || pulse) this._queueFrame();
+    else this.lastFrameMs = 0;
   }
 
   _exposeDiagnostics() {

@@ -6,16 +6,28 @@ plugins {
 def game = rootProject.file('../dist/chimebound.html')
 def shell = rootProject.file('../shells/native-shell.js')
 
-abstract class CopyGame extends DefaultTask {
-    @InputFiles abstract ConfigurableFileCollection getSources()
+// Insert the shell once at build time. The WebView can then stream the asset
+// directly without decoding and copying the whole bundle on every launch.
+abstract class PackageGame extends DefaultTask {
+    @InputFile abstract RegularFileProperty getGameFile()
+    @InputFile abstract RegularFileProperty getShellFile()
     @OutputDirectory abstract DirectoryProperty getOutput()
-    @TaskAction void copy() {
+    @TaskAction void bundle() {
+        def html = gameFile.get().asFile.getText('UTF-8')
+        def shellScript = shellFile.get().asFile.getText('UTF-8')
+        def marker = '<head>'
+        def start = html.indexOf(marker)
+        if (start < 0) throw new GradleException('Missing <head> in the game bundle')
+        def split = start + marker.length()
         def dir = output.get().asFile
         dir.deleteDir()
         dir.mkdirs()
-        sources.files.each {
-            if (!it.file) throw new GradleException("Missing $it. Run: node tools/bundle.mjs")
-            new File(dir, it.name).bytes = it.bytes
+        new File(dir, 'chimebound.html').withWriter('UTF-8') { writer ->
+            writer.write(html, 0, split)
+            writer.write('<script>')
+            writer.write(shellScript)
+            writer.write('</script>')
+            writer.write(html, split, html.length() - split)
         }
     }
 }
@@ -38,9 +50,10 @@ android {
     }
 }
 
-def copyGame = tasks.register('copyGame', CopyGame) {
-    sources.from(game, shell)
+def packageGame = tasks.register('packageGame', PackageGame) {
+    gameFile.set(game)
+    shellFile.set(shell)
 }
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
-    variant.sources.assets.addGeneratedSourceDirectory(copyGame) { it.output }
+    variant.sources.assets.addGeneratedSourceDirectory(packageGame) { it.output }
 }
