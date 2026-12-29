@@ -348,27 +348,28 @@ export class ChimeboundAudio {
     this._notesLoaded = false;
     this._loadStarted = false;
     this._notesReady = this._makeDeferred();
-    this._allReady = this._makeDeferred();
-    this._analyserTimer = null;
+    this._allReady = null;
+    this._ambienceLoads = new Map();
     this._analyserData = null;
     this._closed = false;
+    this._sleepTimer = null;
+    this._sleeping = false;
 
     this._amb = {
       foreground: typeof document === 'undefined' ? true : !document.hidden,
       ducked: false,
       player: null,
       outgoing: null,
-      outgoingGain: 0,
-      gain: 0,
-      timer: null,
+      get gain() { return this.player?.gainNode.gain.value ?? 0; },
     };
 
+    if (this.options.volumes) this.setVolumes(this.options.volumes);
     this._boundVisibility = () => this._onVisibilityChange();
     if (typeof document !== 'undefined' && document.addEventListener) {
       document.addEventListener('visibilitychange', this._boundVisibility);
     }
     this._boundAutoUnlock = () => {
-      this.unlock().catch(() => {});
+      this.unlock({ waitAll: false }).catch(() => {});
     };
     if (typeof window !== 'undefined' && window.addEventListener) {
       for (const ev of ['pointerdown', 'keydown', 'touchstart']) {
@@ -428,7 +429,6 @@ export class ChimeboundAudio {
     this._buildGraph();
     this._renderPercussion();
     this._applyVolumesToNodes();
-    this._startAnalyserSampling();
     this._log('context', { sampleRate: ctx.sampleRate, state: ctx.state });
     return ctx;
   }
@@ -489,11 +489,7 @@ export class ChimeboundAudio {
     this.ambienceBus.gain.value = v.ambience / 100;
   }
 
-  _startAnalyserSampling() {
-    if (this._analyserTimer) return;
-    this._analyserTimer = setInterval(() => this._sampleAnalyser(), 50);
-  }
-
+  // Only diagnostics use RMS. Sampling it continuously wakes an otherwise idle page.
   _sampleAnalyser() {
     if (!this.analyser) return 0;
     if (!this._analyserData || this._analyserData.length !== this.analyser.fftSize) {
@@ -518,12 +514,10 @@ export class ChimeboundAudio {
   unlock(options = {}) {
     const waitAll = !options || options.waitAll !== false;
     if (this._unlockPromise) {
-      const resume =
-        this.ctx && this.ctx.state === 'suspended'
-          ? this.ctx.resume().catch(() => {})
-          : Promise.resolve();
-      const base = resume.then(() => this._unlockPromise);
-      return waitAll ? base.then(() => this._allReady.promise) : base;
+      this._wake();
+      this._sleepIfSilent();
+      const base = this._unlockPromise;
+      return waitAll ? base.then(() => this._preloadAmbience()) : base;
     }
     this._unlockPromise = (async () => {
       try {
@@ -542,6 +536,7 @@ export class ChimeboundAudio {
         await this._notesReady.promise;
         this._updateAmbience();
         this._removeUnlockListeners();
+        this._sleepIfSilent();
         this._log('unlock', { state: this.ctx.state, decodedVoices: this.decodedVoices });
         return true;
       } catch (err) {
@@ -551,7 +546,7 @@ export class ChimeboundAudio {
       }
     })();
     const base = this._unlockPromise;
-    return waitAll ? base.then(() => this._allReady.promise) : base;
+    return waitAll ? base.then(() => this._preloadAmbience()) : base;
   }
 
   whenReady() {
@@ -569,7 +564,7 @@ export class ChimeboundAudio {
       this.assets = window.__CHIMEBOUND_ASSETS__;
     }
     this._loadNotes();
-    this._loadAmbience();
+    this._updateAmbience();
   }
 
   _noteAssetValue(voice, anchor) {
@@ -730,38 +725,35 @@ export class ChimeboundAudio {
     if (this.currentScene != null) this._updateAmbience();
   }
 
-  async _loadAmbience() {
-    const order = [];
-    if (
-      this.currentScene != null &&
-      this.currentScene >= 0 &&
-      this.currentScene < AMBIENCE_TRACKS.length
-    ) {
-      order.push(this.currentScene);
-    }
-    for (let i = 0; i < AMBIENCE_TRACKS.length; i++) {
-      if (!order.includes(i)) order.push(i);
-    }
-    for (const scene of order) {
-      if (this._ambienceBuffers[scene]) continue;
-      try {
-        const buffer = await this._loadAmbienceBuffer(scene);
-        if (buffer) {
-          this._ambienceBuffers[scene] = buffer;
-          this.decodedAmbience++;
-          this._log('assetsAmbience', { scene, decodedAmbience: this.decodedAmbience });
-          if (this.currentScene === scene) this._updateAmbience();
-        }
-      } catch (err) {
-        this._log('ambienceError', { scene, message: String(err) });
+  // A stereo soundscape occupies about 16 MB decoded. A playing source owns
+  // its buffer through the crossfade, so the cache only needs the active scene.
+  _ensureAmbience(scene) {
+    if (this._ambienceBuffers[scene]) return Promise.resolve();
+    if (this._ambienceLoads.has(scene)) return this._ambienceLoads.get(scene);
+    const load = this._loadAmbienceBuffer(scene).then((buffer) => {
+      if (!buffer || this._closed || (!this._allReady && scene !== this.currentScene)) return;
+      this._ambienceBuffers[scene] = buffer;
+      this.decodedAmbience++;
+      this._log('assetsAmbience', { scene, decodedAmbience: this.decodedAmbience });
+      if (scene === this.currentScene) this._updateAmbience();
+    }).catch((err) => {
+      this._log('ambienceError', { scene, message: String(err) });
+    }).finally(() => this._ambienceLoads.delete(scene));
+    this._ambienceLoads.set(scene, load);
+    return load;
+  }
+
+  // Explicit whenReady()/waitAll callers still get the entire asset bank.
+  _preloadAmbience() {
+    this._allReady ??= (async () => {
+      for (let scene = 0; scene < AMBIENCE_TRACKS.length; scene++) {
+        await this._ensureAmbience(scene);
       }
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
-    this._allReady.resolve({ voices: this.decodedVoices, ambience: this.decodedAmbience });
-    this._log('assetsAll', {
-      decodedVoices: this.decodedVoices,
-      decodedAmbience: this.decodedAmbience,
-    });
+      const result = { voices: this.decodedVoices, ambience: this.decodedAmbience };
+      this._log('assetsAll', { decodedVoices: result.voices, decodedAmbience: result.ambience });
+      return result;
+    })();
+    return this._allReady;
   }
 
   // ---- Volumes -----------------------------------------------------------
@@ -838,7 +830,7 @@ export class ChimeboundAudio {
       if (this.previewPlaying || this._preview) this.stopPreview();
     }
     this._updateAmbience();
-    this._startAmbienceTick();
+    this._sleepIfSilent();
     this._log('volume', {
       volumes: this.getVolumes(),
       effectiveGains: this._getEffectiveGains(),
@@ -864,6 +856,7 @@ export class ChimeboundAudio {
         } catch (err) {}
       }
       if (bucket) bucket.delete(entry);
+      if (!this.activeVoices) this._sleepIfSilent();
     };
     entry.finish = finish;
     entry.stopNow = () => {
@@ -1066,13 +1059,13 @@ export class ChimeboundAudio {
         return 0;
       }
     }
-    if (!this._loadStarted) this.unlock().catch(() => {});
+    if (!this._loadStarted) this.unlock({ waitAll: false }).catch(() => {});
     if (!this._notesLoaded) {
       this._pendingTapCues.push(list);
       this._log('tapQueued', { count: list.length });
       return 0;
     }
-    if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+    this._wake();
 
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const strength = now - this._lastTapTime < RAPID_TAP_WINDOW_MS ? RAPID_TAP_STRENGTH : 1;
@@ -1156,8 +1149,8 @@ export class ChimeboundAudio {
         return false;
       }
     }
-    if (!this._loadStarted) this.unlock().catch(() => {});
-    if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+    if (!this._loadStarted) this.unlock({ waitAll: false }).catch(() => {});
+    this._wake();
     if (!this._notesLoaded) {
       this._pendingPreview = null;
       this._pendingFinish = { score, callbacks: { onStep, onEnd } };
@@ -1300,7 +1293,7 @@ export class ChimeboundAudio {
     this._finish = finish;
     this.finishPlaying = !silent;
     if (!silent) this._setAmbienceDuck(true);
-    finish.timer = setInterval(() => this._tickFinish(token), 12);
+    this._scheduleFinishTick(finish);
     this._log('finish', {
       stepCount,
       previewSize: score.previewSize,
@@ -1312,6 +1305,18 @@ export class ChimeboundAudio {
       silent,
     });
     return true;
+  }
+
+  // Audio nodes already carry exact Web Audio start times. Wake JS only
+  // for the next visible step, ambience transition or playback completion.
+  _scheduleFinishTick(f) {
+    let due = f.totalDurationMs;
+    if (!f.silent && !f.unducked) due = Math.min(due, f.startDelayMs + f.resolutionMs);
+    if (f.nextStep < f.stepCount) {
+      due = Math.min(due, f.startDelayMs + this._stepOnsetMs(f.steps[f.nextStep]));
+    }
+    const delay = due - (this.ctx.currentTime - f.startTime) * 1000;
+    f.timer = setTimeout(() => this._tickFinish(f.token), Math.max(8, delay));
   }
 
   _tickFinish(token) {
@@ -1350,35 +1355,39 @@ export class ChimeboundAudio {
       }
     }
 
-    if (streamNow >= f.totalDurationMs / 1000 - 0.002) {
-      if (f.timer) {
-        clearInterval(f.timer);
-        f.timer = null;
-      }
-      for (const entry of Array.from(f.voices)) entry.stopNow();
-      f.voices.clear();
-      if (f.streamGain) {
-        try {
-          f.streamGain.disconnect();
-        } catch (err) {}
-      }
-      if (this._finish === f) this._finish = null;
-      this.finishPlaying = false;
-      if (!f.silent && !f.unducked) {
-        f.unducked = true;
-        this._setAmbienceDuck(false);
-      }
-      if (f.trace) {
-        f.trace.completed = true;
-        f.trace.completedAtMs = Math.round(streamNow * 1000);
-      }
-      this._log('finishEnd', {});
-      if (f.onEnd) {
-        try {
-          f.onEnd();
-        } catch (err) {
-          this._log('callbackError', { where: 'onEnd', message: String(err) });
-        }
+    if (this._finish !== f) return;
+    if (streamNow < f.totalDurationMs / 1000 - 0.002) {
+      this._scheduleFinishTick(f);
+      return;
+    }
+    if (f.timer) {
+      clearTimeout(f.timer);
+      f.timer = null;
+    }
+    for (const entry of Array.from(f.voices)) entry.stopNow();
+    f.voices.clear();
+    if (f.streamGain) {
+      try {
+        f.streamGain.disconnect();
+      } catch (err) {}
+    }
+    if (this._finish === f) this._finish = null;
+    this.finishPlaying = false;
+    if (!f.silent && !f.unducked) {
+      f.unducked = true;
+      this._setAmbienceDuck(false);
+    }
+    if (f.trace) {
+      f.trace.completed = true;
+      f.trace.completedAtMs = Math.round(streamNow * 1000);
+    }
+    this._sleepIfSilent();
+    this._log('finishEnd', {});
+    if (f.onEnd) {
+      try {
+        f.onEnd();
+      } catch (err) {
+        this._log('callbackError', { where: 'onEnd', message: String(err) });
       }
     }
   }
@@ -1390,7 +1399,7 @@ export class ChimeboundAudio {
     if (f) {
       if (f.trace && !f.trace.completed) f.trace.stoppedEarly = true;
       if (f.timer) {
-        clearInterval(f.timer);
+        clearTimeout(f.timer);
         f.timer = null;
       }
       for (const entry of Array.from(f.voices)) entry.stopNow();
@@ -1404,6 +1413,7 @@ export class ChimeboundAudio {
     const wasPlaying = this.finishPlaying;
     this.finishPlaying = false;
     this._setAmbienceDuck(false);
+    this._sleepIfSilent();
     if (wasPlaying || f) this._log('finishStop', {});
   }
 
@@ -1441,12 +1451,12 @@ export class ChimeboundAudio {
         return false;
       }
     }
-    if (!this._loadStarted) this.unlock().catch(() => {});
-    if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+    if (!this._loadStarted) this.unlock({ waitAll: false }).catch(() => {});
     if (this._effectiveGain('music') <= 0) {
       this._log('previewMuted', {});
       return false;
     }
+    this._wake();
     if (!this._notesLoaded) {
       this._pendingFinish = null;
       this._pendingPreview = {
@@ -1579,7 +1589,7 @@ export class ChimeboundAudio {
     };
     this._preview = preview;
     this.previewPlaying = true;
-    preview.timer = setInterval(() => this._tickPreview(token), 12);
+    this._schedulePreviewTick(preview);
     this._log('preview', {
       beats: limit,
       streamDurationMs,
@@ -1588,6 +1598,13 @@ export class ChimeboundAudio {
       percussion: percussionCount,
     });
     return true;
+  }
+
+  _schedulePreviewTick(p) {
+    const next = p.onStep && p.nextStep < p.limit
+      ? p.startTime + this._stepOnsetMs(p.steps[p.nextStep]) / 1000 : p.endTime;
+    const delay = (Math.min(next, p.endTime) - this.ctx.currentTime) * 1000;
+    p.timer = setTimeout(() => this._tickPreview(p.token), Math.max(8, delay));
   }
 
   _tickPreview(token) {
@@ -1611,28 +1628,32 @@ export class ChimeboundAudio {
         }
       }
     }
-    if (now >= p.endTime - 0.002) {
-      if (p.timer) {
-        clearInterval(p.timer);
-        p.timer = null;
-      }
-      for (const entry of Array.from(p.voices)) entry.stopNow();
-      p.voices.clear();
-      if (p.streamGain) {
-        try {
-          p.streamGain.disconnect();
-        } catch (err) {}
-      }
-      if (this._preview === p) this._preview = null;
-      this.previewPlaying = false;
-      if (p.trace) p.trace.completed = true;
-      this._log('previewEnd', {});
-      if (p.onEnd) {
-        try {
-          p.onEnd();
-        } catch (err) {
-          this._log('callbackError', { where: 'onEnd', message: String(err) });
-        }
+    if (this._preview !== p) return;
+    if (now < p.endTime - 0.002) {
+      this._schedulePreviewTick(p);
+      return;
+    }
+    if (p.timer) {
+      clearTimeout(p.timer);
+      p.timer = null;
+    }
+    for (const entry of Array.from(p.voices)) entry.stopNow();
+    p.voices.clear();
+    if (p.streamGain) {
+      try {
+        p.streamGain.disconnect();
+      } catch (err) {}
+    }
+    if (this._preview === p) this._preview = null;
+    this.previewPlaying = false;
+    if (p.trace) p.trace.completed = true;
+    this._sleepIfSilent();
+    this._log('previewEnd', {});
+    if (p.onEnd) {
+      try {
+        p.onEnd();
+      } catch (err) {
+        this._log('callbackError', { where: 'onEnd', message: String(err) });
       }
     }
   }
@@ -1643,7 +1664,7 @@ export class ChimeboundAudio {
     this._preview = null;
     if (p) {
       if (p.timer) {
-        clearInterval(p.timer);
+        clearTimeout(p.timer);
         p.timer = null;
       }
       for (const entry of Array.from(p.voices)) entry.stopNow();
@@ -1656,13 +1677,14 @@ export class ChimeboundAudio {
     }
     const wasPlaying = this.previewPlaying;
     this.previewPlaying = false;
+    this._sleepIfSilent();
     if (wasPlaying || p) this._log('previewStop', {});
   }
 
   _fadeOutPreview(p) {
     if (!p) return;
     if (p.timer) {
-      clearInterval(p.timer);
+      clearTimeout(p.timer);
       p.timer = null;
     }
     const ctx = this.ctx;
@@ -1728,20 +1750,27 @@ export class ChimeboundAudio {
       this._updateAmbience();
       return true;
     }
+    if (!this._allReady && this.currentScene != null && this._ambienceBuffers[this.currentScene]) {
+      this._ambienceBuffers[this.currentScene] = null;
+      this.decodedAmbience--;
+    }
     this.currentScene = idx;
     const amb = this._amb;
     if (amb.player && amb.player.ready && amb.gain > 0.005 && amb.foreground) {
       this._releaseOutgoing();
-      amb.outgoing = amb.player;
-      amb.outgoingGain = amb.gain;
+      const outgoing = amb.outgoing = amb.player;
       amb.player = null;
-      amb.gain = 0;
+      this._fadeAmbience(outgoing, 0, 0.24);
+      outgoing.source.onended = () => {
+        if (amb.outgoing === outgoing) this._releaseOutgoing();
+      };
+      outgoing.source.stop(this.ctx.currentTime + 0.5);
     } else {
       this._releaseAmbiencePlayer();
     }
     this._log('ambience', { scene: idx, name: AMBIENCE_TRACKS[idx] });
     if (!this.ctx) return true;
-    if (!this._loadStarted) this.unlock().catch(() => {});
+    if (!this._loadStarted) this.unlock({ waitAll: false }).catch(() => {});
     this._updateAmbience();
     return true;
   }
@@ -1750,7 +1779,7 @@ export class ChimeboundAudio {
     const next = !!ducked;
     if (this._amb.ducked === next) return;
     this._amb.ducked = next;
-    this._startAmbienceTick();
+    this._updateAmbience();
     this._log('duck', { ducked: next });
   }
 
@@ -1771,7 +1800,6 @@ export class ChimeboundAudio {
       } catch (err) {}
     }
     this._amb.outgoing = null;
-    this._amb.outgoingGain = 0;
   }
 
   _releaseAmbiencePlayer() {
@@ -1791,7 +1819,6 @@ export class ChimeboundAudio {
       } catch (err) {}
     }
     this._amb.player = null;
-    this._amb.gain = 0;
   }
 
   _createAmbiencePlayer(scene, offsetSec = 0) {
@@ -1825,7 +1852,6 @@ export class ChimeboundAudio {
       paused: false,
     };
     this._amb.player = player;
-    this._amb.gain = 0;
     return player;
   }
 
@@ -1852,9 +1878,9 @@ export class ChimeboundAudio {
     p.ready = false;
     p.paused = true;
     try {
+      p.gainNode.gain.cancelScheduledValues(0);
       p.gainNode.gain.value = 0;
     } catch (err) {}
-    amb.gain = 0;
   }
 
   _resumeAmbiencePlayer() {
@@ -1887,81 +1913,43 @@ export class ChimeboundAudio {
     p.ready = true;
     p.paused = false;
     try {
+      p.gainNode.gain.cancelScheduledValues(0);
       p.gainNode.gain.value = 0;
     } catch (err) {}
-    amb.gain = 0;
     return true;
+  }
+
+  // Match the old 30 ms exponential fades on the audio thread, even when
+  // the main thread is busy generating a puzzle. No JS volume polling.
+  _fadeAmbience(player, target, rate) {
+    const gain = player.gainNode.gain;
+    const now = this.ctx.currentTime;
+    const current = gain.value;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(current, now);
+    gain.setTargetAtTime(target, now, -0.03 / Math.log(1 - rate));
   }
 
   _updateAmbience() {
     const amb = this._amb;
-    if (!this.ctx || !amb.foreground) return;
     const scene = this.currentScene;
-    if (scene == null || scene < 0) return;
-    const level = this._effectiveGain('ambience');
-    if (amb.player) {
-      if (amb.player.paused) {
-        if (level > 0) {
-          if (this._resumeAmbiencePlayer()) this._startAmbienceTick();
-        } else {
-          this._releaseAmbiencePlayer();
-        }
-      } else if (amb.player.ready) {
-        if (level > 0) this._startAmbienceTick();
-        else this._startAmbienceTick();
-      }
+    if (!this.ctx || !amb.foreground || scene == null) return;
+    if (this._effectiveGain('ambience') <= 0) {
+      // The master or ambience bus is already silent.
+      this._releaseOutgoing();
+      this._releaseAmbiencePlayer();
       return;
     }
-    if (level <= 0) return;
-    if (!this._ambienceBuffers[scene]) return;
-    if (this._createAmbiencePlayer(scene, 0)) this._startAmbienceTick();
-  }
-
-  _startAmbienceTick() {
-    if (this._amb.timer) return;
-    if (!this.ctx) return;
-    if (!this._amb.foreground) return;
-    if (!this._amb.player && !this._amb.outgoing) return;
-    this._amb.timer = setInterval(() => this._tickAmbience(), 30);
-  }
-
-  _stopAmbienceTick() {
-    if (this._amb.timer) {
-      clearInterval(this._amb.timer);
-      this._amb.timer = null;
-    }
-  }
-
-  _tickAmbience() {
-    const amb = this._amb;
-    if (!this.ctx || !amb.foreground) {
-      this._stopAmbienceTick();
+    this._wake();
+    if (!this._ambienceBuffers[scene]) {
+      if (this._loadStarted) this._ensureAmbience(scene);
       return;
     }
-    let again = false;
-    const level = this._effectiveGain('ambience');
-    if (amb.outgoing) {
-      amb.outgoingGain *= 0.76;
-      if (amb.outgoingGain < 0.002) {
-        this._releaseOutgoing();
-      } else {
-        try {
-          amb.outgoing.gainNode.gain.value = amb.outgoingGain;
-        } catch (err) {}
-        again = true;
-      }
-    }
-    if (amb.player && amb.player.ready) {
-      const target = level > 0 ? AMBIENCE_VOLUME * (amb.ducked ? AMBIENCE_DUCK : 1) : 0;
-      amb.gain += (target - amb.gain) * (target > amb.gain ? 0.08 : 0.2);
-      if (Math.abs(target - amb.gain) < 0.001) amb.gain = target;
-      try {
-        amb.player.gainNode.gain.value = amb.gain;
-      } catch (err) {}
-      if (amb.gain !== target) again = true;
-      else if (amb.gain === 0) this._releaseAmbiencePlayer();
-    }
-    if (!again && !amb.outgoing) this._stopAmbienceTick();
+    if (amb.player?.paused) this._resumeAmbiencePlayer();
+    const player = amb.player || this._createAmbiencePlayer(scene);
+    if (!player) return;
+    const target = AMBIENCE_VOLUME * (amb.ducked ? AMBIENCE_DUCK : 1);
+    this._fadeAmbience(player, target, target > amb.gain ? 0.08 : 0.2);
   }
 
   _ambForeground(active) {
@@ -1972,7 +1960,6 @@ export class ChimeboundAudio {
       this._log('ambienceResume', { scene: this.currentScene });
       this._updateAmbience();
     } else {
-      this._stopAmbienceTick();
       this._releaseOutgoing();
       this._pauseAmbiencePlayer();
       this._log('ambiencePause', { scene: this.currentScene });
@@ -2004,20 +1991,48 @@ export class ChimeboundAudio {
     this.stopMusic();
   }
 
+  _wake() {
+    clearTimeout(this._sleepTimer);
+    this._sleepTimer = null;
+    if (!this._amb.foreground || !this.ctx || this.ctx.state === 'closed') return;
+    // A previous suspend may still be in flight.
+    if (this._sleeping || this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+    this._sleeping = false;
+  }
+
+  _sleepIfSilent() {
+    if (!this.ctx || this._closed || !this._amb.foreground || this._sleeping ||
+        this._sleepTimer !== null || this._effectiveGain('ambience') > 0) return;
+    // Keep the clock running through short gaps between taps and scheduled steps.
+    this._sleepTimer = setTimeout(() => {
+      this._sleepTimer = null;
+      if (this.activeVoices || this._finish || this._preview || this._effectiveGain('ambience') > 0) return;
+      this._sleeping = true;
+      this.ctx.suspend().catch(() => {});
+    }, 500);
+  }
+
   pause() {
+    clearTimeout(this._sleepTimer);
+    this._sleepTimer = null;
+    this._sleeping = true;
     this._ambForeground(false);
     this.stopMusic();
+    this._pendingTapCues.length = 0;
+    if (this.ctx && this.ctx.state !== 'closed') this.ctx.suspend().catch(() => {});
   }
 
   resume() {
     this._ambForeground(true);
-    if (this.ctx && this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
-    }
+    if (this._effectiveGain('ambience') > 0) this._wake();
   }
 
   isPlaying() {
     return this.finishPlaying || this.previewPlaying;
+  }
+
+  needsUnlock() {
+    return !this.ctx || (!this._sleeping && this.ctx.state === 'suspended');
   }
 
   isUnlocked() {
@@ -2088,13 +2103,9 @@ export class ChimeboundAudio {
     if (this._closed) return;
     this._closed = true;
     this.stopMusic();
-    this._stopAmbienceTick();
+    clearTimeout(this._sleepTimer);
     this._releaseOutgoing();
     this._releaseAmbiencePlayer();
-    if (this._analyserTimer) {
-      clearInterval(this._analyserTimer);
-      this._analyserTimer = null;
-    }
     if (typeof document !== 'undefined' && document.removeEventListener) {
       document.removeEventListener('visibilitychange', this._boundVisibility);
     }

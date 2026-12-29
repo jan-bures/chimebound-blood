@@ -1887,16 +1887,13 @@ export class ChimeboundUI {
   markInteracted(force = false) {
     const now = Date.now();
     this._idle = false;
-    if (!force && now - this._lastIdleReset < 120) {
-      this.updateIdleClass();
-      return;
-    }
+    if (!force && now - this._lastIdleReset < 120) return;
     this._lastIdleReset = now;
     if (this._idleTimer) clearTimeout(this._idleTimer);
     this._idleTimer = setTimeout(() => {
       this._idle = true;
       this.updateIdleClass();
-    }, 2900);
+    }, 4500);
     this.updateIdleClass();
   }
 
