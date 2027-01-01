@@ -767,15 +767,16 @@ export class ChimeboundApp {
   }
 
   _handleRemoteProgress() {
+    const newLevel = this.storage.getLevel();
+    const levelChanged = newLevel !== this.level;
+    this.level = newLevel;
     if (this.viewingKeepsake) {
       this._syncUI();
       return;
     }
-    const newLevel = this.storage.getLevel();
     const save = this.storage.getSave(this.mode);
     const seedChanged = save && save.seed !== this.seed;
-    const levelChanged = this.mode === MODES.TRAIL && newLevel !== this.level;
-    if (levelChanged || seedChanged) {
+    if ((this.mode === MODES.TRAIL && levelChanged) || seedChanged) {
       this._loadMode(this.mode, { advance: false });
       return;
     }
