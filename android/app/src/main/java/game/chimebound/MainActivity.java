@@ -82,7 +82,10 @@ public class MainActivity extends Activity {
                     return new WebResourceResponse("text/html","utf-8",getAssets().open("chimebound.html"));
                 } catch(IOException e) { throw new IllegalStateException("The game file is missing",e); }
             }
-            // Everything else is inline. Answer locally so nothing can reach the network.
+            // Allow encrypted sync API calls when the user turns on Sync in Settings.
+            String url=request.getUrl().toString();
+            if(url.startsWith("https://chimebound.janbures.dev/v1/sync/")) return null;
+            // Everything else is inline. Answer locally so nothing else can reach the network.
             return new WebResourceResponse("text/plain","utf-8",404,"Not Found",Map.of(),new ByteArrayInputStream(new byte[0]));
         }
         @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest request) {

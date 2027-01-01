@@ -8,6 +8,7 @@ import { ChimeboundAudio } from './audio.js';
 import { ChimeboundRenderer, MAX_ZOOM } from './renderer.js';
 import { ChimeboundInput } from './input.js';
 import { ChimeboundUI } from './ui.js';
+import { ChimeboundSync, generateSyncCode } from './sync.js';
 
 function decodeBase64ToBytes(b64) {
   const bin = atob(b64);
@@ -58,6 +59,7 @@ export class ChimeboundApp {
     this.renderer = null;
     this.input = null;
     this.ui = null;
+    this.sync = null;
 
     this.mode = MODES.TRAIL;
     this.level = 1;
@@ -128,6 +130,13 @@ export class ChimeboundApp {
       handlers: this._buildUIHandlers(),
     });
 
+    this.sync = new ChimeboundSync({
+      storage: this.storage,
+      onStatus: (status) => this.ui?.setSyncStatus(status),
+      onRemoteApplied: () => this._handleRemoteProgress(),
+    });
+    this.ui.setSyncStatus(this.sync.getStatus());
+
     this.input = new ChimeboundInput(this.canvas, this.core, {
       getState: () => ({ desktop: this.desktop, controlsHidden: this.controlsHidden }),
       getCam: () => this.cam,
@@ -192,6 +201,7 @@ export class ChimeboundApp {
         this._syncUI();
       } else {
         this.audio?.resume?.();
+        this.sync?.syncNow?.().catch(() => {});
         this.requestRender();
       }
     });
@@ -199,6 +209,11 @@ export class ChimeboundApp {
     // Load initial saved mode and puzzle
     const savedMode = this.storage.getMode();
     this._loadMode(savedMode, { advance: false });
+
+    // Background sync on startup only if the user explicitly enabled it.
+    if (this.sync?.isEnabled()) {
+      this.sync.syncNow().catch(() => {});
+    }
 
     // Expose deterministic QA & debugging handle
     this._exposeDiagnostics();
@@ -239,6 +254,7 @@ export class ChimeboundApp {
     if (targetMode === MODES.TRAIL && advance) {
       level += 1;
       this.storage.setLevel(level);
+      this.sync?.notifyLocalChange();
     }
     this.level = level;
 
@@ -747,6 +763,32 @@ export class ChimeboundApp {
       hints: this.board.hints,
       won: this.board.won,
     });
+    this.sync?.notifyLocalChange();
+  }
+
+  _handleRemoteProgress() {
+    if (this.viewingKeepsake) {
+      this._syncUI();
+      return;
+    }
+    const newLevel = this.storage.getLevel();
+    const save = this.storage.getSave(this.mode);
+    const seedChanged = save && save.seed !== this.seed;
+    const levelChanged = this.mode === MODES.TRAIL && newLevel !== this.level;
+    if (levelChanged || seedChanged) {
+      this._loadMode(this.mode, { advance: false });
+      return;
+    }
+    if (save && save.seed === this.seed && this.board && save.marks.length === this.board.eCount) {
+      const localMoves = this.board.moves || 0;
+      const remoteMoves = save.moves || 0;
+      if ((save.won && !this.board.won) || remoteMoves > localMoves) {
+        this.core.loadMarks(save.marks, save.closures || [], remoteMoves, save.hints || 0);
+        this.board = this.core.getBoardView();
+        this.requestRender();
+      }
+    }
+    this._syncUI();
   }
 
   _flushCamera() {
@@ -833,7 +875,30 @@ export class ChimeboundApp {
       },
       onToggleKeepsake: () => {
         // ui.toggleKeepsake() already persisted the toggle in storage; just sync UI state.
+        this.sync?.notifyLocalChange();
         this._syncUI();
+      },
+      onProgressChanged: () => {
+        this.sync?.notifyLocalChange();
+      },
+      onFavoritesChanged: () => {
+        this.sync?.notifyLocalChange();
+      },
+      onSyncGenerate: () => generateSyncCode(),
+      onSyncConnect: (rawCode) => {
+        this.sync?.enable(rawCode).catch((err) => {
+          this.ui?.setSyncStatus({
+            ...this.sync.getStatus(),
+            state: 'error',
+            message: err?.message || 'Could not enable sync.',
+          });
+        });
+      },
+      onSyncNow: () => {
+        this.sync?.syncNow().catch(() => {});
+      },
+      onSyncDisable: () => {
+        this.sync?.disable();
       },
       onOpenKeepsake: (k) => {
         this._handleUserGesture();

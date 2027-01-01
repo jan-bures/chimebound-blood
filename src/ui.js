@@ -1342,6 +1342,45 @@ export const UI_STYLES = `
   padding: 0 2px;
 }
 .cb-toggle-label { font-size: 14.5px; font-weight: 600; color: var(--cb-cream); }
+.cb-sync { display: flex; flex-direction: column; gap: 8px; margin-bottom: 4px; }
+.cb-sync-row { display: flex; gap: 8px; align-items: center; }
+.cb-sync-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(var(--cb-border-rgb), .75);
+  background: rgba(var(--cb-surface-rgb), .72);
+  color: var(--cb-cream);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.cb-sync-input:focus-visible { outline: 2px solid var(--cb-mint); outline-offset: 1px; }
+.cb-sync-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.cb-sync-actions .cb-btn { flex: 1 1 auto; min-height: 40px; font-size: 13.5px; padding: 0 12px; }
+.cb-sync-code {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(var(--cb-surface-rgb), .6);
+  border: 1px solid rgba(var(--cb-border-rgb), .65);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--cb-mint);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.cb-sync-status { font-size: 12.5px; color: var(--cb-dots); opacity: .9; line-height: 1.35; }
+.cb-sync-status.is-error { color: #ffb3a7; opacity: 1; }
+.cb-sync-status.is-synced { color: var(--cb-mint); opacity: .95; }
 .cb-switch {
   position: relative;
   width: 56px;
@@ -2577,8 +2616,68 @@ export class ChimeboundUI {
         ${hasTouch() ? toggleRow("swipeDraw", "Swipe to draw", st.getSwipeDraw()) : ""}
       </div>
       <div class="cb-keyboard-hint">Tab selects a volume · ← → adjusts</div>
+      <div class="cb-section-head"><span class="cb-cap">Sync</span><span class="cb-rule-line"></span></div>
+      ${this.syncSectionHtml()}
       <button type="button" class="cb-btn cb-btn-primary cb-done-btn" data-action="settings-done" data-testid="settings-done">Done</button>
     </div>`;
+  }
+
+  syncSectionHtml() {
+    const sync = this._syncStatus || { enabled: false, code: "", state: "off", message: "" };
+    const statusClass = sync.state === "error" ? " is-error" : sync.state === "synced" ? " is-synced" : "";
+    const statusText = sync.message
+      || (sync.enabled ? "Syncing automatically between devices." : "Enter the same code on your PC and phone. Progress is encrypted on this device.");
+    if (sync.enabled) {
+      return `<div class="cb-sync" data-testid="sync-section">
+        <div class="cb-sync-code" data-testid="sync-code-display">
+          <span>${esc(sync.code)}</span>
+          <button type="button" class="cb-link-btn" data-action="sync-copy" data-testid="sync-copy">Copy</button>
+        </div>
+        <div class="cb-sync-status${statusClass}" data-testid="sync-status">${esc(statusText)}</div>
+        <div class="cb-sync-actions">
+          <button type="button" class="cb-btn cb-btn-secondary" data-action="sync-now" data-testid="sync-now"${sync.state === "syncing" ? " disabled" : ""}>Sync now</button>
+          <button type="button" class="cb-btn cb-btn-secondary" data-action="sync-disable" data-testid="sync-disable">Turn off</button>
+        </div>
+      </div>`;
+    }
+    return `<div class="cb-sync" data-testid="sync-section">
+      <div class="cb-sync-row">
+        <input type="text" class="cb-sync-input" id="cb-sync-input" data-testid="sync-input" placeholder="e.g. lantern-shrine-4829" autocomplete="off" autocapitalize="none" spellcheck="false" value="${esc(this._syncDraft || sync.code || "")}" />
+      </div>
+      <div class="cb-sync-status${statusClass}" data-testid="sync-status">${esc(statusText)}</div>
+      <div class="cb-sync-actions">
+        <button type="button" class="cb-btn cb-btn-secondary" data-action="sync-generate" data-testid="sync-generate">Generate</button>
+        <button type="button" class="cb-btn cb-btn-primary" data-action="sync-connect" data-testid="sync-connect">Connect</button>
+      </div>
+    </div>`;
+  }
+
+  setSyncStatus(status) {
+    const prevEnabled = !!this._syncStatus?.enabled;
+    this._syncStatus = status ? { ...status } : null;
+    if (this.panel === "settings" && this.panelEl) {
+      if (prevEnabled !== !!this._syncStatus?.enabled) {
+        const container = this.panelEl.querySelector('[data-testid="sync-section"]');
+        if (container) container.outerHTML = this.syncSectionHtml();
+      } else {
+        this._refreshSyncDom();
+      }
+    }
+  }
+
+  _refreshSyncDom() {
+    if (this.panel !== "settings" || !this.panelEl) return;
+    const container = this.panelEl.querySelector('[data-testid="sync-section"]');
+    if (!container) return;
+    const sync = this._syncStatus || { enabled: false, code: "", state: "off", message: "" };
+    const statusEl = container.querySelector('[data-testid="sync-status"]');
+    if (statusEl) {
+      statusEl.className = `cb-sync-status${sync.state === "error" ? " is-error" : sync.state === "synced" ? " is-synced" : ""}`;
+      statusEl.textContent = sync.message
+        || (sync.enabled ? "Syncing automatically between devices." : "Enter the same code on your PC and phone. Progress is encrypted on this device.");
+    }
+    const syncNowBtn = container.querySelector('[data-testid="sync-now"]');
+    if (syncNowBtn) syncNowBtn.disabled = sync.state === "syncing";
   }
 
   keepsakesBodyHtml() {
@@ -2951,6 +3050,39 @@ export class ChimeboundUI {
       case "settings-done":
         this.closePanel();
         break;
+      case "sync-generate": {
+        const code = this.handlers.onSyncGenerate?.() || "";
+        this._syncDraft = code;
+        const input = this.panelEl?.querySelector('[data-testid="sync-input"]');
+        if (input) input.value = code;
+        break;
+      }
+      case "sync-connect": {
+        const input = this.panelEl?.querySelector('[data-testid="sync-input"]');
+        const raw = input ? input.value : (this._syncDraft || "");
+        this._syncDraft = raw;
+        this.handlers.onSyncConnect?.(raw);
+        break;
+      }
+      case "sync-now":
+        this.handlers.onSyncNow?.();
+        break;
+      case "sync-copy": {
+        const code = this._syncStatus?.code || "";
+        if (code && navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(code).catch(() => {});
+        }
+        const btn = this.panelEl?.querySelector('[data-testid="sync-copy"]');
+        if (btn) {
+          btn.textContent = "Copied";
+          setTimeout(() => { if (btn.isConnected) btn.textContent = "Copy"; }, 1400);
+        }
+        break;
+      }
+      case "sync-disable":
+        this._syncDraft = this._syncStatus?.code || "";
+        this.handlers.onSyncDisable?.();
+        break;
       case "keepsake-open":
         this.openKeepsakeByIndex(Number(el.dataset.index));
         break;
@@ -2989,6 +3121,8 @@ export class ChimeboundUI {
     if (el.matches('input[data-action="volume"]')) {
       const channel = Number(el.dataset.channel);
       this.setSliderValue(channel, el.value, { live: true, commit: false });
+    } else if (el.matches('#cb-sync-input')) {
+      this._syncDraft = el.value;
     }
   }
 
